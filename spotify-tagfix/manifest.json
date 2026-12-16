@@ -1,7 +1,7 @@
 {
   "id": "spotify-tagfix",
   "name": "Spotify TagFix",
-  "version": "1.0.0",
+  "version": "1.0.1",
   "api": 1,
   "description": "Corrige automaticamente las etiquetas de las canciones que descarga Aurral usando metadata de Spotify (metodo TagFix).",
   "repository": "https://github.com/ghostfck/aurral-plugin-sp",
@@ -53,10 +53,10 @@
     {
       "key": "protectedArtists",
       "label": "Artistas protegidos",
-      "type": "tags",
+      "type": "text",
       "required": false,
-      "placeholder": "AC/DC",
-      "help": "Nombres con comas o simbolos que no deben separarse al comparar artistas (ej. Tyler, The Creator)."
+      "placeholder": "AC/DC; Tyler, The Creator",
+      "help": "Nombres con comas o simbolos que no deben separarse al comparar, separados por punto y coma ';'."
     },
     {
       "key": "ffmpegPath",
@@ -72,10 +72,6 @@
   "events": [
     "download.finished"
   ],
-  "downloadSource": null,
-  "importList": null,
-  "radio": false,
-  "albumGroups": false,
   "schedule": "15m",
   "apiAccess": true
 }

@@ -63,7 +63,7 @@ test("manifest.json cumple el esquema estricto de Aurral", async () => {
   assert.equal(manifest.schedule, "15m");
   assert.equal(manifest.apiAccess, true);
   assert.deepEqual(manifest.actions, []);
-  const validTypes = new Set(["text", "password", "number", "boolean", "tags"]);
+  const validTypes = new Set(["text", "password", "number", "boolean"]);
   const keys = new Set();
   for (const s of manifest.settings) {
     assert.ok(validTypes.has(s.type), `Invalid setting type: ${s.type}`);

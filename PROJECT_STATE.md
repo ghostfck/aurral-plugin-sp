@@ -1,7 +1,7 @@
 # PROJECT_STATE — Aurral Plugin `spotify-tagfix`
 
 ## Estado actual
-- **Hito completado:** **v1.0.0** — Plugin completo de post-procesado automático de descargas de Aurral usando metadata de Spotify (método TagFix) y escritura atómica sin pérdida con `ffmpeg`.
+- **Hito completado:** **v1.0.1** — Compatibilidad de `manifest.json` con versiones estables de Aurral (`protectedArtists` pasó de `type: "tags"` a `type: "text"` separado por `;` y se omitieron campos opcionales sin uso).
 - **Ubicación:** `C:\Users\I7 8VS GEN\Downloads\ANTIGRAVITY\tests\aurral plugin`
 - **Repositorio GitHub:** `https://github.com/ghostfck/aurral-plugin-sp`
 - **Dependencias externas:** **0** (solo módulos nativos de Node + `ffmpeg` incluido en el Docker oficial de Aurral).
