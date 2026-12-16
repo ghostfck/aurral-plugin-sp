@@ -60,8 +60,8 @@
       "label": "Orden de fuentes de letras",
       "type": "text",
       "required": false,
-      "placeholder": "applemusic,lrcred,lyricsplus,betterlyrics,unison,lrclib,qqmusic,kugou",
-      "help": "IDs separados por coma en orden de prioridad. Disponibles: applemusic, lrcred, lyricsplus, betterlyrics, unison, lrclib, qqmusic, kugou, netease."
+      "placeholder": "applemusic,lrcred,lyricsplus,betterlyrics,lrclib...",
+      "help": "IDs separados por coma en orden de prioridad. Por defecto: applemusic,lrcred,lyricsplus,betterlyrics,unison,lrclib,qqmusic,kugou (tambien disponible: netease)."
     },
     {
       "key": "keepSingles",

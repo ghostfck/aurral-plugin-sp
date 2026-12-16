@@ -63,13 +63,24 @@ test("manifest.json cumple el esquema estricto de Aurral", async () => {
   assert.equal(manifest.schedule, "15m");
   assert.equal(manifest.apiAccess, true);
   assert.deepEqual(manifest.actions, []);
+  assert.ok(manifest.name.length <= 60);
+  assert.ok(manifest.version.length <= 40);
+  assert.ok((manifest.description || "").length <= 300);
   assert.ok(manifest.uses.length <= 10, `uses max 10, got ${manifest.uses.length}`);
+  for (const u of manifest.uses) assert.ok(u.length <= 80, `use too long: ${u}`);
   assert.ok(manifest.settings.length <= 30, `settings max 30, got ${manifest.settings.length}`);
   const validTypes = new Set(["text", "password", "number", "boolean"]);
   const keys = new Set();
   for (const s of manifest.settings) {
     assert.ok(validTypes.has(s.type), `Invalid setting type: ${s.type}`);
     assert.ok(!keys.has(s.key), `Duplicate setting key: ${s.key}`);
+    assert.ok(s.label.length <= 60, `label > 60: ${s.key}`);
+    if (s.placeholder !== undefined) {
+      assert.ok(s.placeholder.length <= 60, `placeholder > 60: ${s.key} (${s.placeholder.length})`);
+    }
+    if (s.help !== undefined) {
+      assert.ok(s.help.length <= 300, `help > 300: ${s.key} (${s.help.length})`);
+    }
     keys.add(s.key);
   }
 });
