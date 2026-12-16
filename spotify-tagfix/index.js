@@ -1060,7 +1060,9 @@ class SpotifyClient {
 
     const raw = await this.queryPathfinder(payload);
     const matches = parseSearchDesktop(raw);
-    this.setCached(cacheKey, matches, SEARCH_CACHE_TTL_MS);
+    if (matches.length > 0) {
+      this.setCached(cacheKey, matches, SEARCH_CACHE_TTL_MS);
+    }
     return { matches: structuredClone(matches), fromCache: false };
   }
 
@@ -1085,6 +1087,10 @@ class SpotifyClient {
           q: `track:${cleanTitle} artist:${cleanArtist}`,
           isIsrc: false,
         });
+        queries.push({
+          q: `${cleanArtist} ${cleanTitle}`,
+          isIsrc: false,
+        });
       } else if (cleanTitle) {
         queries.push({ q: cleanTitle, isIsrc: false });
       }
@@ -1104,6 +1110,10 @@ class SpotifyClient {
       if (cleanTitle && cleanArtist) {
         queries.push({
           q: `track:${cleanTitle} artist:${cleanArtist}`,
+          isIsrc: false,
+        });
+        queries.push({
+          q: `${cleanArtist} ${cleanTitle}`,
           isIsrc: false,
         });
       } else if (cleanTitle) {
