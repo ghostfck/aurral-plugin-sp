@@ -150,6 +150,42 @@ test("matcher protege artistas con coma y prioriza album frente a single", () =>
     ["Tyler, The Creator"],
   );
   assert.ok(albumScore > remixScore + 15);
+
+  // Enrichment: local has only main artist & short album title, Spotify adds collaborators + (feat. ...)
+  const amaaraeLocal = {
+    title: "SAD GIRLZ LUV MONEY (remix)",
+    artist: "Amaarae",
+    album: "SAD GIRLZ LUV MONEY (remix)",
+    durationMs: 204000,
+  };
+  const amaaraeSpot = {
+    trackId: "am1",
+    title: "SAD GIRLZ LUV MONEY Remix (feat. Kali Uchis and Moliy)",
+    artist: "Amaarae, Kali Uchis, MOLIY",
+    artists: ["Amaarae", "Kali Uchis", "MOLIY"],
+    albumArtist: "Amaarae",
+    albumArtists: ["Amaarae"],
+    album: "SAD GIRLZ LUV MONEY Remix (feat. Kali Uchis and Moliy)",
+    albumType: "SINGLE",
+    trackNumber: 1,
+    totalTracks: 1,
+    durationMs: 204763,
+  };
+  const enrichedScore = __internals.scoreCandidate(amaaraeLocal, amaaraeSpot, false, []);
+  assert.ok(
+    enrichedScore >= 90,
+    `Expected >=90 when Spotify enriches missing collaborators, got ${enrichedScore}`,
+  );
+  const enrichedNoAlbum = __internals.scoreCandidate(
+    { ...amaaraeLocal, album: "" },
+    amaaraeSpot,
+    false,
+    [],
+  );
+  assert.ok(
+    enrichedNoAlbum >= 80,
+    `Expected >=80 even without album when Spotify enriches collaborators, got ${enrichedNoAlbum}`,
+  );
 });
 
 test("ffmpeg escribe tags en mp3, flac, m4a y mp4 preservando AURRAL_IDS y genre", async () => {

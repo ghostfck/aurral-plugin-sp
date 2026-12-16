@@ -373,7 +373,14 @@ function artistSimilarity(localArtists, spotifyArtists) {
   const union = new Set([...setL, ...setS]).size;
   const overlap = union > 0 ? inter / union : 0;
   const mainSim = sequenceRatio(localKeys[0], spotKeys[0]);
-  return Math.min(1, 0.65 * overlap + 0.35 * mainSim);
+  let sim = Math.min(1, 0.65 * overlap + 0.35 * mainSim);
+
+  // Do not penalize when Spotify enriches a track with featured collaborators
+  // while every local artist (including the primary artist) already matches.
+  if (inter === setL.size && setL.size < setS.size && mainSim >= 0.9) {
+    sim = Math.max(sim, 0.88);
+  }
+  return sim;
 }
 
 function isAlbumMatch(m) {
@@ -423,8 +430,13 @@ function scoreCandidate(track, cand, matchedByIsrc, protectedArtists = []) {
   const titleSim = textSimilarity(local.title, spot.title);
   const artSim = artistSimilarity(local.artists, spot.artists);
 
-  const localAlbum = String(track.album || "").trim();
-  const spotAlbum = String(cand.album || "").trim();
+  const stripAlbumCollabs = (s) =>
+    String(s || "")
+      .replace(PAREN_COLLAB_RE, "")
+      .replace(TRAILING_COLLAB_RE, "")
+      .trim();
+  const localAlbum = stripAlbumCollabs(track.album);
+  const spotAlbum = stripAlbumCollabs(cand.album);
   const hasBothAlbums = Boolean(localAlbum && spotAlbum);
   const albumSim = hasBothAlbums ? textSimilarity(localAlbum, spotAlbum) : 0;
 
@@ -732,7 +744,9 @@ class SpotifyClient {
     for (const [k, entry] of this.memCache.entries()) {
       if (entry.exp > now) obj[k] = entry;
     }
-    await writeJsonAtomic(this.cachePath, obj).catch(() => {});
+    await writeJsonAtomic(this.cachePath, obj).catch((err) => {
+      console.warn(`No se pudo guardar cache local: ${err.message}`);
+    });
   }
 
   async pace() {
@@ -985,7 +999,8 @@ class SpotifyClient {
       };
       this.setCached(cacheKey, meta, ALBUM_CACHE_TTL_MS);
       return meta;
-    } catch {
+    } catch (err) {
+      console.warn(`No se pudo obtener metadata de album Spotify (${cleanId}): ${err.message}`);
       return null;
     }
   }
@@ -1168,7 +1183,8 @@ class SpotifyClient {
       }
       const ext = mime.includes("png") ? ".png" : ".jpg";
       return { buffer, ext, mime, source: "Spotify", url: coverUrl };
-    } catch {
+    } catch (err) {
+      console.warn(`No se pudo descargar portada de Spotify (${coverUrl}): ${err.message}`);
       return null;
     }
   }
@@ -1904,7 +1920,8 @@ async function fetchLyricsUnison({ title, artist, album }) {
       const parsed = JSON.parse(text);
       const data = parsed?.data && typeof parsed.data === "object" ? parsed.data : parsed;
       rawLyrics = String(data?.ttml || data?.lyrics || data?.lrc || "").trim();
-    } catch {
+    } catch (err) {
+      console.warn(`JSON invalido en Unison Lyrics: ${err.message}`);
       return null;
     }
   }
@@ -2278,6 +2295,11 @@ async function readAudioTags(ffmpegPath, filePath) {
     // Fallback if ffmpeg wrote ffmetadata to stdout before non-zero exit
     const tags = parseFfmetadata(err?.stdout || "");
     const durationMs = parseDurationFromStderr(err?.stderr || "");
+    if (!Object.keys(tags).length && !durationMs) {
+      console.warn(
+        `Error leyendo tags previos con ffmpeg en ${path.basename(filePath)}: ${err?.message || "desconocido"}`,
+      );
+    }
     return { tags, durationMs };
   }
 }
@@ -2779,16 +2801,16 @@ async function processSingleItem(item, ctx, cfg) {
 
   if (!decision) {
     await finalizeRestore();
-    console.log(
-      `Sin resultados en Spotify para "${trackInfo.artist} - ${trackInfo.title}"`,
+    console.warn(
+      `Sin resultados en Spotify para ${path.basename(originalPath)} ("${trackInfo.artist} - ${trackInfo.title}", album="${trackInfo.album}")`,
     );
     return { status: "nomatch" };
   }
 
   if (decision.rejected) {
     await finalizeRestore();
-    console.log(
-      `Coincidencia descartada (${decision.best.score}% < ${cfg.minConfidence}%) para "${trackInfo.artist} - ${trackInfo.title}" vs "${decision.best.cand.artist} - ${decision.best.cand.title}"`,
+    console.warn(
+      `Coincidencia descartada (${decision.best.score}% < ${cfg.minConfidence}%) para ${path.basename(originalPath)}: local="${trackInfo.artist} - ${trackInfo.title}" vs Spotify="${decision.best.cand.artist} - ${decision.best.cand.title}" [${decision.best.cand.album}]`,
     );
     return { status: "low_confidence" };
   }
@@ -2814,6 +2836,10 @@ async function processSingleItem(item, ctx, cfg) {
       );
       if (lyricsResult && cfg.embedLyrics) {
         target.lyrics = lyricsResult.lyrics;
+      } else if (!lyricsResult) {
+        console.warn(
+          `Letra no encontrada para "${target.artist} - ${target.title}" (fuentes probadas: ${cfg.lyricsProviders.join(", ")})`,
+        );
       }
     }
   }
@@ -2832,6 +2858,11 @@ async function processSingleItem(item, ctx, cfg) {
   let cover = null;
   if (audioNeedsWrite && wantCover && COVER_SUPPORTED_EXTS.has(ext)) {
     cover = await resolveBestCover(match, cfg);
+    if (!cover) {
+      console.warn(
+        `Portada HD no encontrada (iTunes/Deezer/Spotify) para "${target.artist} - ${target.album || target.title}"`,
+      );
+    }
   }
 
   let writeRes = { coverApplied: false };
@@ -2850,7 +2881,11 @@ async function processSingleItem(item, ctx, cfg) {
   await finalizeRestore();
 
   if (cfg.saveLrcFile && lyricsResult) {
-    await writeLrcSidecar(restoreTarget, lyricsResult.lyrics);
+    await writeLrcSidecar(restoreTarget, lyricsResult.lyrics).catch((lrcErr) => {
+      console.warn(
+        `No se pudo guardar archivo .lrc para ${path.basename(restoreTarget)}: ${lrcErr.message}`,
+      );
+    });
   }
 
   const coverNote =

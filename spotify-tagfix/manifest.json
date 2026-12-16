@@ -1,7 +1,7 @@
 {
   "id": "spotify-tagfix",
   "name": "Spotify TagFix",
-  "version": "1.3.0",
+  "version": "1.3.1",
   "api": 1,
   "description": "Corrige automaticamente etiquetas (Spotify), portadas HD (iTunes/Deezer/Spotify) y letras sincronizadas (9 fuentes de TagFix) en descargas de Aurral.",
   "repository": "https://github.com/ghostfck/aurral-plugin-sp",
