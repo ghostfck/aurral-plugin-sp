@@ -1,0 +1,1729 @@
+import { execFile } from "node:child_process";
+import { createHmac, randomBytes } from "node:crypto";
+import fs from "node:fs/promises";
+import path from "node:path";
+import { promisify } from "node:util";
+
+const execFileAsync = promisify(execFile);
+
+// ---------------------------------------------------------------------------
+// Constants (ported from TagFix src/spotify.rs)
+// ---------------------------------------------------------------------------
+
+const TOTP_VERSION = 61;
+const TOTP_SECRET_V61 = [
+  44, 55, 47, 42, 70, 40, 34, 114, 76, 74, 50, 111, 120, 97, 75, 76, 94, 102,
+  43, 69, 49, 120, 118, 80, 64, 78,
+];
+
+const SEARCH_DESKTOP_HASH =
+  "fcad5a3e0d5af727fb76966f06971c19cfa2275e6ff7671196753e008611873c";
+const GET_ALBUM_HASH =
+  "b9bfabef66ed756e5e13f68a942deb60bd4125ec1f1be8cc42769dc0259b4b10";
+
+const OPEN_SPOTIFY_URL = "https://open.spotify.com";
+const TOKEN_URL = "https://open.spotify.com/api/token";
+const CLIENT_TOKEN_URL = "https://clienttoken.spotify.com/v1/clienttoken";
+const PATHFINDER_URL = "https://api-partner.spotify.com/pathfinder/v2/query";
+
+const USER_AGENT =
+  "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/120.0.0.0 Safari/537.36";
+
+const SUPPORTED_AUDIO_EXTS = new Set([
+  ".mp3",
+  ".flac",
+  ".m4a",
+  ".mp4",
+  ".m4b",
+  ".ogg",
+  ".opus",
+  ".wav",
+  ".wave",
+  ".aiff",
+  ".aif",
+  ".aac",
+  ".wv",
+]);
+
+const COVER_SUPPORTED_EXTS = new Set([".mp3", ".flac", ".m4a", ".mp4", ".m4b"]);
+const VORBIS_STYLE_EXTS = new Set([".flac", ".ogg", ".opus"]);
+
+const SEARCH_CACHE_TTL_MS = 24 * 60 * 60 * 1000;
+const ALBUM_CACHE_TTL_MS = 7 * 24 * 60 * 60 * 1000;
+const MAX_CACHE_ENTRIES = 600;
+const MAX_QUEUE_RETRIES = 3;
+const DRAIN_DEBOUNCE_MS = 300;
+const HTTP_TIMEOUT_MS = 15_000;
+const FFMPEG_TIMEOUT_MS = 60_000;
+
+const APP_CONFIG_RE =
+  /<script id="appServerConfig" type="text\/plain">([^<]+)<\/script>/;
+const YEAR_RE = /\d{4}/;
+const PAREN_COLLAB_RE =
+  /\s*[(\[]\s*(?:feat\.?|ft\.?|featuring|with|con)\s+([^)\]]+)[)\]]/gi;
+const TRAILING_COLLAB_RE = /\s+(?:feat\.?|ft\.?|featuring|with)\s+(.+)$/i;
+const ARTIST_SPLIT_RE =
+  /\s*(?:,|;|&|\||\bfeat\.?\b|\bft\.?\b|\bfeaturing\b|\bwith\b|\bx\b)\s*|\s+\/\s+/i;
+
+const VARIANT_PATTERNS = [
+  [
+    "remix",
+    /\b(?:remix|rmx|rework|bootleg|vip mix|club mix|extended mix|sped up|slowed)\b/,
+  ],
+  ["live", /\b(?:live|en vivo|ao vivo|unplugged|concert|concierto)\b/],
+  ["acoustic", /\b(?:acoustic|acustica|acustico)\b/],
+  ["demo", /\b(?:demo|rough mix)\b/],
+  ["instrumental", /\b(?:instrumental|karaoke)\b/],
+];
+
+// ---------------------------------------------------------------------------
+// Config helpers
+// ---------------------------------------------------------------------------
+
+function parseConfig(settings = {}) {
+  const rawSep =
+    typeof settings.artistSeparator === "string"
+      ? settings.artistSeparator
+      : "";
+  const artistSeparator = rawSep.length > 0 ? rawSep : ", ";
+
+  const embedCover = Boolean(settings.embedCover);
+  const preferAlbumVersions = !Boolean(settings.keepSingles);
+
+  const parsedMin = Number(settings.minConfidence);
+  const minConfidence =
+    Number.isFinite(parsedMin) && parsedMin >= 0 && parsedMin <= 100
+      ? Math.round(parsedMin)
+      : 70;
+
+  const parsedDelay = Number(settings.requestDelayMs);
+  const requestDelayMs =
+    Number.isFinite(parsedDelay) && parsedDelay >= 100
+      ? Math.round(parsedDelay)
+      : 250;
+
+  let protectedArtists = [];
+  if (Array.isArray(settings.protectedArtists)) {
+    protectedArtists = settings.protectedArtists
+      .map((s) => String(s).trim())
+      .filter(Boolean);
+  } else if (typeof settings.protectedArtists === "string") {
+    protectedArtists = settings.protectedArtists
+      .split(/\r?\n|;/)
+      .map((s) => s.trim())
+      .filter(Boolean);
+  }
+
+  const ffmpegPath =
+    typeof settings.ffmpegPath === "string" && settings.ffmpegPath.trim()
+      ? settings.ffmpegPath.trim()
+      : "ffmpeg";
+
+  return {
+    artistSeparator,
+    embedCover,
+    preferAlbumVersions,
+    minConfidence,
+    requestDelayMs,
+    protectedArtists,
+    ffmpegPath,
+  };
+}
+
+// ---------------------------------------------------------------------------
+// Text normalization & TagFix scoring (40 / 35 / 25)
+// ---------------------------------------------------------------------------
+
+function stripAccents(text) {
+  return String(text || "")
+    .normalize("NFKD")
+    .replace(/[\u0300-\u036f]/g, "");
+}
+
+function normalizeText(text) {
+  if (!text) return "";
+  return stripAccents(text)
+    .toLowerCase()
+    .replace(/[^\p{L}\p{N}\s]/gu, " ")
+    .replace(/\s+/g, " ")
+    .trim();
+}
+
+function normalizeIdentityKey(text) {
+  if (!text) return "";
+  const mapped = String(text)
+    .normalize("NFC")
+    .replace(/[\u200B\u200C\u200D\uFEFF]/g, "")
+    .replace(/[\u00A0\u202F\u2007]/g, " ")
+    .replace(/[\u2018\u2019\u02BC\u00B4`]/g, "'")
+    .replace(/[\u201C\u201D\u201E\u00AB\u00BB]/g, '"')
+    .replace(/[\u2013\u2014\u2212]/g, "-");
+  return stripAccents(mapped)
+    .toLowerCase()
+    .replace(/\s+/g, " ")
+    .trim();
+}
+
+function normalizeArtistKey(name) {
+  if (!name) return "";
+  return stripAccents(name)
+    .toLowerCase()
+    .replace(/[^a-z0-9]/g, "");
+}
+
+function escapeRegExp(str) {
+  return str.replace(/[.*+?^${}()|[\]\\]/g, "\\$&");
+}
+
+function splitArtistTokens(artistStr, protectedArtists = []) {
+  const raw = String(artistStr || "").trim();
+  if (!raw) return [];
+
+  const placeholders = [];
+  let masked = raw;
+  const sortedProtected = [...protectedArtists]
+    .map((s) => s.trim())
+    .filter(Boolean)
+    .sort((a, b) => b.length - a.length);
+
+  for (const name of sortedProtected) {
+    const escaped = escapeRegExp(name).replace(/\\ /g, "\\s+");
+    const re = new RegExp(escaped, "gi");
+    masked = masked.replace(re, (match) => {
+      const token = `__PROT_${placeholders.length}__`;
+      placeholders.push(match);
+      return token;
+    });
+  }
+
+  const parts = masked.split(ARTIST_SPLIT_RE);
+  const out = [];
+  const seen = new Set();
+
+  for (let part of parts) {
+    part = part.trim();
+    if (!part) continue;
+    for (let i = 0; i < placeholders.length; i++) {
+      part = part.replaceAll(`__PROT_${i}__`, placeholders[i]);
+    }
+    const key = normalizeArtistKey(part);
+    if (key && !seen.has(key)) {
+      seen.add(key);
+      out.push(part);
+    }
+  }
+  return out;
+}
+
+function splitTitleAndCollabs(title, artist, protectedArtists = []) {
+  let cleanTitle = String(title || "").trim();
+  const artists = splitArtistTokens(artist, protectedArtists);
+  const seen = new Set(artists.map(normalizeArtistKey));
+
+  const addExtra = (chunk) => {
+    for (const extra of splitArtistTokens(chunk, protectedArtists)) {
+      const k = normalizeArtistKey(extra);
+      if (k && !seen.has(k)) {
+        seen.add(k);
+        artists.push(extra);
+      }
+    }
+  };
+
+  cleanTitle = cleanTitle.replace(PAREN_COLLAB_RE, (_, inner) => {
+    addExtra(inner);
+    return "";
+  });
+  cleanTitle = cleanTitle.replace(TRAILING_COLLAB_RE, (_, inner) => {
+    addExtra(inner);
+    return "";
+  });
+
+  return { title: cleanTitle.trim(), artists };
+}
+
+function sequenceRatio(a, b) {
+  if (!a || !b) return 0;
+  if (a === b) return 1;
+
+  // Ratcliff/Obershelp recursive longest-common-substring ratio
+  function matchCount(s1, s2) {
+    let bestLen = 0;
+    let bestI = 0;
+    let bestJ = 0;
+    const prev = new Int32Array(s2.length + 1);
+    let curr = new Int32Array(s2.length + 1);
+    for (let i = 1; i <= s1.length; i++) {
+      curr.fill(0);
+      for (let j = 1; j <= s2.length; j++) {
+        if (s1[i - 1] === s2[j - 1]) {
+          const val = prev[j - 1] + 1;
+          curr[j] = val;
+          if (val > bestLen) {
+            bestLen = val;
+            bestI = i - val;
+            bestJ = j - val;
+          }
+        }
+      }
+      prev.set(curr);
+    }
+    if (bestLen === 0) return 0;
+    let total = bestLen;
+    if (bestI > 0 && bestJ > 0) {
+      total += matchCount(s1.slice(0, bestI), s2.slice(0, bestJ));
+    }
+    if (bestI + bestLen < s1.length && bestJ + bestLen < s2.length) {
+      total += matchCount(
+        s1.slice(bestI + bestLen),
+        s2.slice(bestJ + bestLen),
+      );
+    }
+    return total;
+  }
+
+  return (2 * matchCount(a, b)) / (a.length + b.length);
+}
+
+function textSimilarity(a, b) {
+  let na = normalizeText(a);
+  let nb = normalizeText(b);
+  if (!na || !nb) {
+    na = normalizeIdentityKey(a);
+    nb = normalizeIdentityKey(b);
+  }
+  if (!na || !nb) return 0;
+  if (na === nb) return 1;
+  return sequenceRatio(na, nb);
+}
+
+function artistSimilarity(localArtists, spotifyArtists) {
+  if (!localArtists.length || !spotifyArtists.length) return 0;
+  const localKeys = localArtists.map(normalizeArtistKey).filter(Boolean);
+  const spotKeys = spotifyArtists.map(normalizeArtistKey).filter(Boolean);
+  if (!localKeys.length || !spotKeys.length) return 0;
+  if (
+    localKeys.length === spotKeys.length &&
+    localKeys.every((k, i) => k === spotKeys[i])
+  ) {
+    return 1;
+  }
+  const setL = new Set(localKeys);
+  const setS = new Set(spotKeys);
+  let inter = 0;
+  for (const k of setL) if (setS.has(k)) inter++;
+  const union = new Set([...setL, ...setS]).size;
+  const overlap = union > 0 ? inter / union : 0;
+  const mainSim = sequenceRatio(localKeys[0], spotKeys[0]);
+  return Math.min(1, 0.65 * overlap + 0.35 * mainSim);
+}
+
+function isAlbumMatch(m) {
+  if (!m) return false;
+  const atype = String(m.albumType || "").toUpperCase();
+  if (atype === "ALBUM") return true;
+  if (atype === "SINGLE" || atype === "COMPILATION") return false;
+  return (m.totalTracks || 0) > 1;
+}
+
+function extractVariants(text) {
+  const norm = normalizeText(text);
+  const out = new Set();
+  if (!norm) return out;
+  for (const [label, re] of VARIANT_PATTERNS) {
+    if (re.test(norm)) out.add(label);
+  }
+  return out;
+}
+
+function hasVariantConflict(track, cand) {
+  const localVars = new Set([
+    ...extractVariants(track.title),
+    ...extractVariants(track.album),
+  ]);
+  const candVars = new Set([
+    ...extractVariants(cand.title),
+    ...extractVariants(cand.album),
+  ]);
+  for (const v of localVars) {
+    if (!candVars.has(v)) return true;
+  }
+  for (const v of candVars) {
+    if (!localVars.has(v)) return true;
+  }
+  return false;
+}
+
+function scoreCandidate(track, cand, matchedByIsrc, protectedArtists = []) {
+  const local = splitTitleAndCollabs(
+    track.title,
+    track.artist,
+    protectedArtists,
+  );
+  const spot = splitTitleAndCollabs(cand.title, cand.artist, protectedArtists);
+
+  const titleSim = textSimilarity(local.title, spot.title);
+  const artSim = artistSimilarity(local.artists, spot.artists);
+
+  const localAlbum = String(track.album || "").trim();
+  const spotAlbum = String(cand.album || "").trim();
+  const hasBothAlbums = Boolean(localAlbum && spotAlbum);
+  const albumSim = hasBothAlbums ? textSimilarity(localAlbum, spotAlbum) : 0;
+
+  let score;
+  if (hasBothAlbums) {
+    const base = 100 * (0.4 * titleSim + 0.35 * artSim + 0.25 * albumSim);
+    if (matchedByIsrc) {
+      const titleOk = !local.title || titleSim >= 0.7;
+      const artistOk = !local.artists.length || artSim >= 0.7;
+      const albumOk = albumSim >= 0.5;
+      score =
+        titleOk && artistOk && albumOk
+          ? Math.round(90 + 10 * (0.4 * titleSim + 0.35 * artSim + 0.25 * albumSim))
+          : Math.min(84, Math.round(base));
+    } else {
+      score = Math.round(base);
+    }
+  } else if (matchedByIsrc) {
+    const titleOk = !local.title || titleSim >= 0.7;
+    const artistOk = !local.artists.length || artSim >= 0.7;
+    score =
+      titleOk && artistOk
+        ? Math.round(90 + 10 * (0.55 * titleSim + 0.45 * artSim))
+        : Math.min(80, Math.round(80 * (0.55 * titleSim + 0.45 * artSim)));
+  } else {
+    score = Math.min(85, Math.round(85 * (0.55 * titleSim + 0.45 * artSim)));
+  }
+
+  // Modest penalty only for large duration mismatches (> 45s) on real tracks
+  if (track.durationMs >= 15_000 && cand.durationMs >= 15_000) {
+    const diffMs = Math.abs(track.durationMs - cand.durationMs);
+    if (diffMs > 45_000) {
+      score -= Math.min(10, Math.round((diffMs - 45_000) / 10_000));
+    }
+  }
+
+  // Penalize variant mismatch (e.g. Remix vs original, Live vs studio)
+  if (hasVariantConflict(track, cand)) {
+    score -= 22;
+  }
+
+  return Math.max(0, Math.min(100, score));
+}
+
+function pickBestMatch(track, lookup, options) {
+  const { preferAlbumVersions, minConfidence, protectedArtists } = options;
+  if (!lookup || !Array.isArray(lookup.matches) || !lookup.matches.length) {
+    return null;
+  }
+
+  const scored = lookup.matches.map((cand) => ({
+    cand,
+    score: scoreCandidate(
+      track,
+      cand,
+      Boolean(lookup.matchedByIsrc),
+      protectedArtists,
+    ),
+    isAlbum: isAlbumMatch(cand),
+  }));
+
+  scored.sort((a, b) => {
+    if (b.score !== a.score) return b.score - a.score;
+    if (preferAlbumVersions && a.isAlbum !== b.isAlbum) {
+      return a.isAlbum ? -1 : 1;
+    }
+    return 0;
+  });
+
+  let best = scored[0];
+  if (preferAlbumVersions && !best.isAlbum) {
+    const albumAlt = scored.find(
+      (item) =>
+        item.isAlbum &&
+        item.score >= minConfidence &&
+        best.score - item.score <= 6,
+    );
+    if (albumAlt) best = albumAlt;
+  }
+
+  if (best.score < minConfidence) {
+    return { rejected: true, best };
+  }
+  return { rejected: false, best };
+}
+
+// ---------------------------------------------------------------------------
+// Anonymous Spotify Web Client (TOTP v61 + Pathfinder GraphQL)
+// ---------------------------------------------------------------------------
+
+function generateTotp(nowSec = Date.now() / 1000) {
+  let keyStr = "";
+  for (let idx = 0; idx < TOTP_SECRET_V61.length; idx++) {
+    const transformed = TOTP_SECRET_V61[idx] ^ ((idx % 33) + 9);
+    keyStr += String(transformed);
+  }
+  const counter = BigInt(Math.floor(nowSec / 30));
+  const counterBuf = Buffer.alloc(8);
+  counterBuf.writeBigUInt64BE(counter, 0);
+
+  const digest = createHmac("sha1", Buffer.from(keyStr, "utf8"))
+    .update(counterBuf)
+    .digest();
+  const offset = digest[digest.length - 1] & 0x0f;
+  const codeInt =
+    (((digest[offset] & 0x7f) << 24) |
+      ((digest[offset + 1] & 0xff) << 16) |
+      ((digest[offset + 2] & 0xff) << 8) |
+      (digest[offset + 3] & 0xff)) >>>
+    0;
+
+  return {
+    code: String(codeInt % 1_000_000).padStart(6, "0"),
+    version: TOTP_VERSION,
+  };
+}
+
+function idFromUri(uri) {
+  if (typeof uri !== "string" || !uri) return "";
+  const parts = uri.split(":");
+  return parts[parts.length - 1].trim();
+}
+
+function parseYearObj(dateObj) {
+  if (!dateObj || typeof dateObj !== "object") return null;
+  if (typeof dateObj.year === "number" && dateObj.year > 0) {
+    return Math.trunc(dateObj.year);
+  }
+  if (typeof dateObj.isoString === "string") {
+    const m = YEAR_RE.exec(dateObj.isoString);
+    if (m) return Number(m[0]);
+  }
+  return null;
+}
+
+function bestCoverUrl(coverArt) {
+  const sources = coverArt?.sources;
+  if (!Array.isArray(sources)) return null;
+  let bestUrl = null;
+  let bestWidth = -1;
+  for (const src of sources) {
+    if (!src?.url) continue;
+    const width = typeof src.width === "number" ? src.width : 0;
+    if (width >= bestWidth) {
+      bestWidth = width;
+      bestUrl = String(src.url);
+    }
+  }
+  return bestUrl;
+}
+
+function extractArtistList(artistsObj) {
+  const items = artistsObj?.items;
+  if (!Array.isArray(items)) return [];
+  const names = [];
+  const seen = new Set();
+  for (const item of items) {
+    const name = String(item?.profile?.name ?? item?.name ?? "").trim();
+    if (name && !seen.has(name.toLowerCase())) {
+      seen.add(name.toLowerCase());
+      names.push(name);
+    }
+  }
+  return names;
+}
+
+function parseSearchDesktop(payload) {
+  const searchV2 = payload?.data?.searchV2;
+  const items = searchV2?.tracksV2?.items ?? searchV2?.tracks?.items;
+  if (!Array.isArray(items)) return [];
+
+  const matches = [];
+  for (const entry of items) {
+    const track = entry?.item?.data ?? entry?.track ?? entry?.data;
+    if (!track || typeof track !== "object") continue;
+
+    const trackId =
+      (typeof track.id === "string" && track.id.trim()) || idFromUri(track.uri);
+    const title = String(track.name || "").trim();
+    if (!trackId || !title) continue;
+
+    const artists = extractArtistList(track.artists);
+    const albumObj = track.albumOfTrack || {};
+    const albumId =
+      (typeof albumObj.id === "string" && albumObj.id.trim()) ||
+      idFromUri(albumObj.uri);
+    const album = String(albumObj.name || "").trim();
+
+    const rawAlbumArtists = extractArtistList(albumObj.artists);
+    const albumArtists = rawAlbumArtists.length
+      ? rawAlbumArtists
+      : artists.length
+        ? [artists[0]]
+        : [];
+
+    const durationMs =
+      Number(
+        track?.duration?.totalMilliseconds ??
+          track?.trackDuration?.totalMilliseconds ??
+          0,
+      ) || 0;
+    const rawTotal = Number(albumObj?.tracks?.totalCount ?? 0);
+    const totalTracks = rawTotal > 0 ? Math.trunc(rawTotal) : null;
+    const rawTrackNum = Number(track.trackNumber ?? track.number ?? 0);
+    const trackNumber = rawTrackNum > 0 ? Math.trunc(rawTrackNum) : null;
+    const albumType = String(albumObj.type || "")
+      .trim()
+      .toUpperCase();
+    const explicit =
+      String(track?.contentRating?.label || "").toUpperCase() === "EXPLICIT";
+
+    matches.push({
+      trackId,
+      albumId,
+      title,
+      artist: artists.join(", "),
+      artists,
+      albumArtist: albumArtists.join(", "),
+      albumArtists,
+      album,
+      year: parseYearObj(albumObj.date),
+      trackNumber,
+      totalTracks,
+      coverUrl: bestCoverUrl(albumObj.coverArt),
+      explicit,
+      durationMs,
+      albumType,
+    });
+  }
+  return matches;
+}
+
+function normalizeQuery(query) {
+  return String(query || "")
+    .trim()
+    .toLowerCase()
+    .replace(/\s+/g, " ");
+}
+
+function sleep(ms) {
+  return new Promise((resolve) => setTimeout(resolve, ms));
+}
+
+class SpotifyClient {
+  constructor() {
+    this.webSession = null;
+    this.lastRequestAt = 0;
+    this.minDelayMs = 250;
+    this.memCache = new Map();
+    this.cacheDirty = false;
+    this.cachePath = null;
+    this.cacheLoaded = false;
+  }
+
+  setDelayMs(ms) {
+    this.minDelayMs = Math.max(100, Number(ms) || 250);
+  }
+
+  async attachCache(dataFolder) {
+    if (!dataFolder) return;
+    const target = path.join(dataFolder, "spotify-cache.json");
+    if (this.cacheLoaded && this.cachePath === target) return;
+    this.cachePath = target;
+    this.cacheLoaded = true;
+    try {
+      const raw = await fs.readFile(target, "utf8");
+      const parsed = JSON.parse(raw);
+      if (parsed && typeof parsed === "object") {
+        const now = Date.now();
+        for (const [k, entry] of Object.entries(parsed)) {
+          if (entry && typeof entry.exp === "number" && entry.exp > now) {
+            this.memCache.set(k, entry);
+          }
+        }
+      }
+    } catch {
+      // Cache does not exist yet or was unreadable; start clean
+    }
+  }
+
+  getCached(key) {
+    const entry = this.memCache.get(key);
+    if (!entry) return null;
+    if (entry.exp <= Date.now()) {
+      this.memCache.delete(key);
+      return null;
+    }
+    return entry.val;
+  }
+
+  setCached(key, val, ttlMs) {
+    if (this.memCache.size >= MAX_CACHE_ENTRIES) {
+      const oldestKey = this.memCache.keys().next().value;
+      if (oldestKey !== undefined) this.memCache.delete(oldestKey);
+    }
+    this.memCache.set(key, { exp: Date.now() + ttlMs, val });
+    this.cacheDirty = true;
+  }
+
+  async flushCache() {
+    if (!this.cacheDirty || !this.cachePath) return;
+    this.cacheDirty = false;
+    const obj = {};
+    const now = Date.now();
+    for (const [k, entry] of this.memCache.entries()) {
+      if (entry.exp > now) obj[k] = entry;
+    }
+    await writeJsonAtomic(this.cachePath, obj).catch(() => {});
+  }
+
+  async pace() {
+    const now = Date.now();
+    const wait = this.minDelayMs - (now - this.lastRequestAt);
+    if (wait > 0) await sleep(wait);
+    this.lastRequestAt = Date.now();
+  }
+
+  async fetchWithRetry(url, init = {}, maxRetries = 3) {
+    for (let attempt = 0; attempt <= maxRetries; attempt++) {
+      await this.pace();
+      const resp = await fetch(url, {
+        ...init,
+        signal: AbortSignal.timeout(HTTP_TIMEOUT_MS),
+      });
+      if (resp.status === 429 && attempt < maxRetries) {
+        const retryAfter = Number(resp.headers.get("retry-after") || "1");
+        const waitMs = Math.max(250, Math.min(15_000, retryAfter * 1000));
+        await sleep(waitMs);
+        continue;
+      }
+      return resp;
+    }
+    throw new Error("Limite de reintentos alcanzado en Spotify (429)");
+  }
+
+  async authenticate(force = false) {
+    const nowSec = Date.now() / 1000;
+    if (
+      !force &&
+      this.webSession &&
+      nowSec <
+        Math.min(
+          this.webSession.accessExpiresAt,
+          this.webSession.clientExpiresAt,
+        ) -
+          60
+    ) {
+      return this.webSession;
+    }
+
+    // Step 1: open.spotify.com session cookies + clientVersion
+    const r1 = await this.fetchWithRetry(OPEN_SPOTIFY_URL, {
+      headers: { "User-Agent": USER_AGENT },
+    });
+    if (r1.status >= 400) {
+      throw new Error(`Error inicializando sesion Spotify Web (${r1.status})`);
+    }
+
+    const setCookies =
+      typeof r1.headers.getSetCookie === "function"
+        ? r1.headers.getSetCookie()
+        : [];
+    const cookiePairs = [];
+    let deviceId = "unknown";
+    for (const rawCookie of setCookies) {
+      const firstPart = rawCookie.split(";")[0]?.trim();
+      if (!firstPart) continue;
+      cookiePairs.push(firstPart);
+      const eq = firstPart.indexOf("=");
+      if (eq > 0) {
+        const cname = firstPart.slice(0, eq).trim();
+        const cval = firstPart.slice(eq + 1).trim();
+        if (cname === "sp_t" && cval) deviceId = cval;
+      }
+    }
+    const cookieHeader = cookiePairs.join("; ");
+
+    const html = await r1.text();
+    let clientVersion = "1.2.50.0";
+    const mCfg = APP_CONFIG_RE.exec(html);
+    if (mCfg?.[1]) {
+      try {
+        const decoded = Buffer.from(mCfg[1], "base64").toString("utf8");
+        const cfg = JSON.parse(decoded);
+        if (typeof cfg?.clientVersion === "string" && cfg.clientVersion) {
+          clientVersion = cfg.clientVersion;
+        }
+      } catch {
+        // Keep fallback clientVersion
+      }
+    }
+
+    // Step 2: anonymous web-player accessToken using TOTP v61
+    const totp = generateTotp();
+    const tokenParams = new URLSearchParams({
+      reason: "init",
+      productType: "web-player",
+      totp: totp.code,
+      totpVer: String(totp.version),
+      totpServer: totp.code,
+    });
+    const r2 = await this.fetchWithRetry(`${TOKEN_URL}?${tokenParams}`, {
+      headers: {
+        "User-Agent": USER_AGENT,
+        ...(cookieHeader ? { Cookie: cookieHeader } : {}),
+      },
+    });
+    if (r2.status !== 200) {
+      throw new Error(
+        `No se pudo obtener token de Spotify Web (HTTP ${r2.status})`,
+      );
+    }
+    const tokenData = await r2.json();
+    const accessToken = String(tokenData?.accessToken || "");
+    const clientId = String(tokenData?.clientId || "");
+    if (!accessToken || !clientId) {
+      throw new Error("Respuesta de token incompleta en Spotify Web");
+    }
+    const accessExpiresAt =
+      typeof tokenData?.accessTokenExpirationTimestampMs === "number"
+        ? tokenData.accessTokenExpirationTimestampMs / 1000
+        : nowSec + 1800;
+
+    // Step 3: clienttoken
+    const ctPayload = {
+      client_data: {
+        client_version: clientVersion,
+        client_id: clientId,
+        js_sdk_data: {
+          device_brand: "unknown",
+          device_model: "unknown",
+          os: "windows",
+          os_version: "NT 10.0",
+          device_id: deviceId,
+          device_type: "computer",
+        },
+      },
+    };
+    const r3 = await this.fetchWithRetry(CLIENT_TOKEN_URL, {
+      method: "POST",
+      headers: {
+        "Content-Type": "application/json",
+        Accept: "application/json",
+        "User-Agent": USER_AGENT,
+        Origin: OPEN_SPOTIFY_URL,
+        Referer: `${OPEN_SPOTIFY_URL}/`,
+      },
+      body: JSON.stringify(ctPayload),
+    });
+    if (r3.status !== 200) {
+      throw new Error(
+        `No se pudo obtener client-token de Spotify (HTTP ${r3.status})`,
+      );
+    }
+    const ctData = await r3.json();
+    const granted = ctData?.granted_token || {};
+    const clientToken = String(granted.token || "");
+    if (!clientToken) {
+      throw new Error("Client-token vacio en respuesta de Spotify");
+    }
+    const expiresAfter = Number(granted.expires_after_seconds || 1_209_600);
+    const clientExpiresAt = nowSec + expiresAfter;
+
+    this.webSession = {
+      accessToken,
+      clientToken,
+      clientVersion,
+      accessExpiresAt,
+      clientExpiresAt,
+    };
+    return this.webSession;
+  }
+
+  async queryPathfinder(payload) {
+    for (let attempt = 0; attempt < 2; attempt++) {
+      const ws = await this.authenticate(attempt > 0);
+      const resp = await this.fetchWithRetry(PATHFINDER_URL, {
+        method: "POST",
+        headers: {
+          "Content-Type": "application/json",
+          Authorization: `Bearer ${ws.accessToken}`,
+          "Client-Token": ws.clientToken,
+          "Spotify-App-Version": ws.clientVersion,
+          "App-Platform": "WebPlayer",
+          "User-Agent": USER_AGENT,
+          Origin: OPEN_SPOTIFY_URL,
+          Referer: `${OPEN_SPOTIFY_URL}/`,
+        },
+        body: JSON.stringify(payload),
+      });
+      if (resp.status === 401 && attempt === 0) {
+        this.webSession = null;
+        continue;
+      }
+      if (resp.status >= 400) {
+        const body = (await resp.text().catch(() => "")).slice(0, 200);
+        throw new Error(`Spotify Pathfinder HTTP ${resp.status}: ${body}`);
+      }
+      return resp.json();
+    }
+    throw new Error("Sesion de Spotify expirada tras reintento");
+  }
+
+  async getAlbumMetadata(albumId) {
+    const cleanId = String(albumId || "").trim();
+    if (!cleanId) return null;
+
+    const cacheKey = `album:${cleanId}`;
+    const cached = this.getCached(cacheKey);
+    if (cached) return cached;
+
+    const payload = {
+      operationName: "getAlbum",
+      variables: {
+        uri: `spotify:album:${cleanId}`,
+        locale: "",
+        offset: 0,
+        limit: 50,
+      },
+      extensions: {
+        persistedQuery: {
+          version: 1,
+          sha256Hash: GET_ALBUM_HASH,
+        },
+      },
+    };
+
+    try {
+      const raw = await this.queryPathfinder(payload);
+      const albumUnion = raw?.data?.albumUnion;
+      if (!albumUnion || typeof albumUnion !== "object") return null;
+
+      const tracksV2 = albumUnion.tracksV2 || {};
+      const items = Array.isArray(tracksV2.items) ? tracksV2.items : [];
+      const trackNumbers = {};
+      for (let idx = 0; idx < items.length; idx++) {
+        const tr = items[idx]?.track || {};
+        const tid =
+          (typeof tr.id === "string" && tr.id.trim()) || idFromUri(tr.uri);
+        const tnum = Number(tr.trackNumber) || idx + 1;
+        if (tid && tnum > 0) trackNumbers[tid] = Math.trunc(tnum);
+      }
+
+      const rawTotal = Number(tracksV2.totalCount || 0);
+      const totalTracks =
+        rawTotal > 0 ? Math.trunc(rawTotal) : items.length || null;
+      const albumArtists = extractArtistList(albumUnion.artists);
+
+      const meta = {
+        year: parseYearObj(albumUnion.date),
+        totalTracks,
+        albumArtist: albumArtists.join(", "),
+        albumArtists,
+        trackNumbers,
+        albumType: String(albumUnion.type || "")
+          .trim()
+          .toUpperCase(),
+      };
+      this.setCached(cacheKey, meta, ALBUM_CACHE_TTL_MS);
+      return meta;
+    } catch {
+      return null;
+    }
+  }
+
+  async enrichMatchWithAlbum(match) {
+    if (!match?.albumId) return;
+    const needs =
+      match.year == null ||
+      match.trackNumber == null ||
+      match.totalTracks == null ||
+      !match.albumArtists?.length;
+    if (!needs) return;
+
+    const meta = await this.getAlbumMetadata(match.albumId);
+    if (!meta) return;
+
+    if (match.year == null && meta.year != null) match.year = meta.year;
+    if (match.totalTracks == null && meta.totalTracks != null) {
+      match.totalTracks = meta.totalTracks;
+    }
+    if (meta.albumArtists?.length) {
+      match.albumArtists = meta.albumArtists;
+      match.albumArtist = meta.albumArtist;
+    }
+    if (!match.albumType && meta.albumType) match.albumType = meta.albumType;
+    if (match.trackNumber == null && meta.trackNumbers?.[match.trackId]) {
+      match.trackNumber = meta.trackNumbers[match.trackId];
+    }
+  }
+
+  async searchRaw(query, limit = 10) {
+    const cacheKey = `search:${normalizeQuery(query)}`;
+    const cached = this.getCached(cacheKey);
+    if (cached) {
+      return { matches: structuredClone(cached), fromCache: true };
+    }
+
+    const payload = {
+      operationName: "searchDesktop",
+      variables: {
+        searchTerm: query,
+        offset: 0,
+        limit,
+        numberOfTopResults: 5,
+        includeAudiobooks: false,
+        includeArtistHasConcertsField: false,
+        includePreReleases: true,
+        includeAuthors: false,
+      },
+      extensions: {
+        persistedQuery: {
+          version: 1,
+          sha256Hash: SEARCH_DESKTOP_HASH,
+        },
+      },
+    };
+
+    const raw = await this.queryPathfinder(payload);
+    const matches = parseSearchDesktop(raw);
+    this.setCached(cacheKey, matches, SEARCH_CACHE_TTL_MS);
+    return { matches: structuredClone(matches), fromCache: false };
+  }
+
+  async searchTrack({ title, artist, album, isrc, preferAlbumVersions }) {
+    const cleanIsrc = String(isrc || "")
+      .trim()
+      .toUpperCase();
+    const cleanTitle = String(title || "").trim();
+    const cleanArtist = String(artist || "").trim();
+    const cleanAlbum = String(album || "").trim();
+
+    const queries = [];
+    if (preferAlbumVersions) {
+      if (cleanTitle && cleanArtist && cleanAlbum) {
+        queries.push({
+          q: `track:${cleanTitle} artist:${cleanArtist} album:${cleanAlbum}`,
+          isIsrc: false,
+        });
+      }
+      if (cleanTitle && cleanArtist) {
+        queries.push({
+          q: `track:${cleanTitle} artist:${cleanArtist}`,
+          isIsrc: false,
+        });
+      } else if (cleanTitle) {
+        queries.push({ q: cleanTitle, isIsrc: false });
+      }
+      if (cleanIsrc) {
+        queries.push({ q: `isrc:${cleanIsrc}`, isIsrc: true });
+      }
+    } else {
+      if (cleanIsrc) {
+        queries.push({ q: `isrc:${cleanIsrc}`, isIsrc: true });
+      }
+      if (cleanTitle && cleanArtist && cleanAlbum) {
+        queries.push({
+          q: `track:${cleanTitle} artist:${cleanArtist} album:${cleanAlbum}`,
+          isIsrc: false,
+        });
+      }
+      if (cleanTitle && cleanArtist) {
+        queries.push({
+          q: `track:${cleanTitle} artist:${cleanArtist}`,
+          isIsrc: false,
+        });
+      } else if (cleanTitle) {
+        queries.push({ q: cleanTitle, isIsrc: false });
+      }
+    }
+
+    if (!queries.length) {
+      return { matches: [], matchedByIsrc: false, queryUsed: "" };
+    }
+
+    const enrichLimit = preferAlbumVersions ? 5 : 3;
+    const merged = [];
+    const seenIds = new Set();
+    let firstHitQuery = "";
+    let firstHitIsrc = false;
+
+    for (let i = 0; i < queries.length; i++) {
+      const { q, isIsrc } = queries[i];
+      const { matches } = await this.searchRaw(q, 10);
+      if (!matches.length) continue;
+
+      for (let j = 0; j < Math.min(enrichLimit, matches.length); j++) {
+        await this.enrichMatchWithAlbum(matches[j]);
+      }
+
+      if (!preferAlbumVersions) {
+        return { matches, matchedByIsrc: isIsrc, queryUsed: q };
+      }
+
+      if (!firstHitQuery) {
+        firstHitQuery = q;
+        firstHitIsrc = isIsrc;
+      }
+      for (const cand of matches) {
+        if (!seenIds.has(cand.trackId)) {
+          seenIds.add(cand.trackId);
+          merged.push(cand);
+        }
+      }
+
+      const hasMoreText = queries.slice(i + 1).some((item) => !item.isIsrc);
+      const topSlice = merged.slice(0, enrichLimit);
+      if (topSlice.some(isAlbumMatch) || !hasMoreText) {
+        return {
+          matches: merged,
+          matchedByIsrc: firstHitIsrc,
+          queryUsed: firstHitQuery,
+        };
+      }
+    }
+
+    return {
+      matches: merged,
+      matchedByIsrc: firstHitIsrc,
+      queryUsed: firstHitQuery || queries[0].q,
+    };
+  }
+
+  async downloadCover(coverUrl) {
+    if (!coverUrl) return null;
+    try {
+      const resp = await this.fetchWithRetry(coverUrl, {
+        headers: { "User-Agent": USER_AGENT },
+      });
+      if (resp.status >= 400) return null;
+      const mime = String(resp.headers.get("content-type") || "image/jpeg")
+        .split(";")[0]
+        .trim()
+        .toLowerCase();
+      const buffer = Buffer.from(await resp.arrayBuffer());
+      if (!buffer.length) return null;
+      const ext = mime.includes("png") ? ".png" : ".jpg";
+      return { buffer, ext, mime };
+    } catch {
+      return null;
+    }
+  }
+}
+
+// ---------------------------------------------------------------------------
+// FFmpeg audio tag reader & atomic lossless writer (no ffprobe required)
+// ---------------------------------------------------------------------------
+
+function unescapeFfmetadata(value) {
+  return value.replace(/\\([=;#\\\n])/g, "$1");
+}
+
+function parseFfmetadata(text) {
+  const tags = {};
+  const lines = String(text || "").split(/\r?\n/);
+  let inSection = false;
+
+  for (let i = 0; i < lines.length; i++) {
+    let line = lines[i];
+    if (!line || line.startsWith(";") || line.startsWith("#")) continue;
+    if (line.startsWith("[")) {
+      inSection = true;
+      continue;
+    }
+    if (inSection) continue; // Only global/file tags before [CHAPTER]/[STREAM]
+
+    // Handle multi-line escaped values
+    while (line.endsWith("\\") && !line.endsWith("\\\\") && i + 1 < lines.length) {
+      line = line.slice(0, -1) + "\n" + lines[++i];
+    }
+
+    const eq = line.indexOf("=");
+    if (eq <= 0) continue;
+    const k = line.slice(0, eq).trim().toLowerCase();
+    const v = unescapeFfmetadata(line.slice(eq + 1)).trim();
+    if (k && v && tags[k] === undefined) {
+      tags[k] = v;
+    }
+  }
+  return tags;
+}
+
+function parseDurationFromStderr(stderr) {
+  const m = /Duration:\s*(\d+):(\d+):(\d+(?:\.\d+)?)/.exec(String(stderr || ""));
+  if (!m) return 0;
+  const hrs = Number(m[1]);
+  const mins = Number(m[2]);
+  const secs = Number(m[3]);
+  return Math.round((hrs * 3600 + mins * 60 + secs) * 1000);
+}
+
+async function readAudioTags(ffmpegPath, filePath) {
+  try {
+    const { stdout, stderr } = await execFileAsync(
+      ffmpegPath,
+      ["-hide_banner", "-i", filePath, "-f", "ffmetadata", "-"],
+      {
+        timeout: FFMPEG_TIMEOUT_MS,
+        maxBuffer: 4 * 1024 * 1024,
+      },
+    );
+    const tags = parseFfmetadata(stdout);
+    const durationMs = parseDurationFromStderr(stderr);
+    return { tags, durationMs };
+  } catch (err) {
+    // Fallback if ffmpeg wrote ffmetadata to stdout before non-zero exit
+    const tags = parseFfmetadata(err?.stdout || "");
+    const durationMs = parseDurationFromStderr(err?.stderr || "");
+    return { tags, durationMs };
+  }
+}
+
+function buildTargetTags(match, separator) {
+  const artistList = match.artists?.length
+    ? match.artists
+    : match.artist
+      ? [match.artist]
+      : [];
+  const albumArtistList = match.albumArtists?.length
+    ? match.albumArtists
+    : match.albumArtist
+      ? [match.albumArtist]
+      : artistList.slice(0, 1);
+
+  return {
+    title: match.title || "",
+    artist: artistList.join(separator),
+    album_artist: albumArtistList.join(separator),
+    album: match.album || "",
+    date: match.year ? String(match.year) : "",
+    trackNumber: match.trackNumber || null,
+    totalTracks: match.totalTracks || null,
+  };
+}
+
+function normalizeTrackNum(raw) {
+  const m = /^(\d+)/.exec(String(raw || "").trim());
+  return m ? Number(m[1]) : null;
+}
+
+function needsTagUpdate(existingTags, target, embedCover) {
+  if (embedCover) return true;
+  if (target.title && (existingTags.title || "") !== target.title) return true;
+  if (target.artist && (existingTags.artist || "") !== target.artist) return true;
+  if (
+    target.album_artist &&
+    (existingTags.album_artist || existingTags.albumartist || "") !==
+      target.album_artist
+  ) {
+    return true;
+  }
+  if (target.album && (existingTags.album || "") !== target.album) return true;
+  if (target.date) {
+    const curYear = YEAR_RE.exec(existingTags.date || existingTags.year || "")?.[0] || "";
+    if (curYear !== target.date) return true;
+  }
+  if (
+    target.trackNumber &&
+    normalizeTrackNum(existingTags.track || existingTags.tracknumber) !==
+      target.trackNumber
+  ) {
+    return true;
+  }
+  return false;
+}
+
+function buildMetadataArgs(ext, target) {
+  const args = [];
+  const add = (k, v) => {
+    if (v !== undefined && v !== null && String(v).trim() !== "") {
+      args.push("-metadata", `${k}=${String(v).trim()}`);
+    }
+  };
+
+  add("title", target.title);
+  add("artist", target.artist);
+  add("album_artist", target.album_artist);
+  add("album", target.album);
+  add("date", target.date);
+
+  if (target.trackNumber) {
+    if (VORBIS_STYLE_EXTS.has(ext)) {
+      add("track", String(target.trackNumber));
+      if (target.totalTracks) add("tracktotal", String(target.totalTracks));
+    } else if (target.totalTracks) {
+      add("track", `${target.trackNumber}/${target.totalTracks}`);
+    } else {
+      add("track", String(target.trackNumber));
+    }
+  }
+
+  return args;
+}
+
+function buildContainerArgs(ext) {
+  if (ext === ".mp3") return ["-id3v2_version", "3"];
+  if (ext === ".m4a" || ext === ".mp4" || ext === ".m4b") {
+    return ["-movflags", "+faststart+use_metadata_tags"];
+  }
+  return [];
+}
+
+async function runFfmpegAtomicWrite({
+  ffmpegPath,
+  filePath,
+  ext,
+  target,
+  cover,
+  dataFolder,
+}) {
+  const dir = path.dirname(filePath);
+  const base = path.basename(filePath, ext);
+  const token = randomBytes(5).toString("hex");
+  const tempAudio = path.join(dir, `.${base}.tagfix-${token}${ext}`);
+  const metaArgs = buildMetadataArgs(ext, target);
+  const containerArgs = buildContainerArgs(ext);
+
+  let coverTempPath = null;
+  const runWrite = async (withCover) => {
+    let args;
+    if (withCover && cover && COVER_SUPPORTED_EXTS.has(ext)) {
+      coverTempPath = path.join(
+        dataFolder || dir,
+        `.cover-${token}${cover.ext}`,
+      );
+      await fs.writeFile(coverTempPath, cover.buffer);
+      args = [
+        "-y",
+        "-v",
+        "error",
+        "-i",
+        filePath,
+        "-i",
+        coverTempPath,
+        "-map",
+        "0:a",
+        "-map",
+        "1:v:0",
+        "-map_metadata",
+        "0",
+        "-c:a",
+        "copy",
+        "-c:v",
+        "copy",
+        "-disposition:v:0",
+        "attached_pic",
+        "-metadata:s:v",
+        "title=Album cover",
+        "-metadata:s:v",
+        "comment=Cover (front)",
+        ...metaArgs,
+        ...containerArgs,
+        tempAudio,
+      ];
+    } else {
+      args = [
+        "-y",
+        "-v",
+        "error",
+        "-i",
+        filePath,
+        "-map",
+        "0",
+        "-map_metadata",
+        "0",
+        "-c",
+        "copy",
+        ...metaArgs,
+        ...containerArgs,
+        tempAudio,
+      ];
+    }
+
+    await execFileAsync(ffmpegPath, args, {
+      timeout: FFMPEG_TIMEOUT_MS,
+      maxBuffer: 2 * 1024 * 1024,
+    });
+
+    const stat = await fs.stat(tempAudio);
+    if (!stat.isFile() || stat.size < 128) {
+      throw new Error("El archivo temporal generado por ffmpeg esta vacio");
+    }
+    await fs.rename(tempAudio, filePath);
+  };
+
+  try {
+    if (cover && COVER_SUPPORTED_EXTS.has(ext)) {
+      try {
+        await runWrite(true);
+        return { coverApplied: true };
+      } catch (coverErr) {
+        // Fallback: never lose text tag fixes if cover stream copy failed
+        await fs.rm(tempAudio, { force: true }).catch(() => {});
+        console.warn(
+          `No se pudo incrustar portada en ${path.basename(filePath)} (${coverErr.message}); aplicando solo etiquetas de texto.`,
+        );
+        await runWrite(false);
+        return { coverApplied: false };
+      }
+    } else {
+      await runWrite(false);
+      return { coverApplied: false };
+    }
+  } finally {
+    await fs.rm(tempAudio, { force: true }).catch(() => {});
+    if (coverTempPath) {
+      await fs.rm(coverTempPath, { force: true }).catch(() => {});
+    }
+  }
+}
+
+// ---------------------------------------------------------------------------
+// Persistent Queue & Immediate Background Drain Engine
+// ---------------------------------------------------------------------------
+
+async function writeJsonAtomic(filePath, data) {
+  const dir = path.dirname(filePath);
+  await fs.mkdir(dir, { recursive: true });
+  const tmp = `${filePath}.${randomBytes(4).toString("hex")}.tmp`;
+  await fs.writeFile(tmp, JSON.stringify(data, null, 2), "utf8");
+  await fs.rename(tmp, filePath);
+}
+
+function resolveTrackPath(rawPath, libraryFolder) {
+  if (!rawPath || typeof rawPath !== "string") return null;
+  if (path.isAbsolute(rawPath)) return rawPath;
+  if (!libraryFolder) return path.resolve(rawPath);
+  return path.resolve(libraryFolder, rawPath);
+}
+
+const spotifyClient = new SpotifyClient();
+let queueLock = Promise.resolve();
+let activeDrainPromise = null;
+let drainTimer = null;
+let latestContext = null;
+let shuttingDown = false;
+
+process.on("disconnect", () => {
+  shuttingDown = true;
+});
+process.on("SIGTERM", () => {
+  shuttingDown = true;
+});
+
+function withQueueLock(fn) {
+  const next = queueLock.then(fn, fn);
+  queueLock = next.catch(() => {});
+  return next;
+}
+
+function queueFilePath(dataFolder) {
+  return path.join(dataFolder, "queue.json");
+}
+
+async function readQueue(dataFolder) {
+  try {
+    const raw = await fs.readFile(queueFilePath(dataFolder), "utf8");
+    const parsed = JSON.parse(raw);
+    return Array.isArray(parsed) ? parsed : [];
+  } catch {
+    return [];
+  }
+}
+
+async function enqueueTrack(dataFolder, item) {
+  return withQueueLock(async () => {
+    const queue = await readQueue(dataFolder);
+    const idx = queue.findIndex((q) => q.filePath === item.filePath);
+    if (idx >= 0) {
+      queue[idx] = { ...queue[idx], ...item, retries: 0 };
+    } else {
+      queue.push({ ...item, retries: 0, enqueuedAt: Date.now() });
+    }
+    await writeJsonAtomic(queueFilePath(dataFolder), queue);
+    return queue.length;
+  });
+}
+
+async function peekQueueHead(dataFolder) {
+  return withQueueLock(async () => {
+    const queue = await readQueue(dataFolder);
+    return queue[0] || null;
+  });
+}
+
+async function popOrRequeue(dataFolder, filePath, retryError = null) {
+  return withQueueLock(async () => {
+    const queue = await readQueue(dataFolder);
+    const idx = queue.findIndex((q) => q.filePath === filePath);
+    if (idx < 0) return queue.length;
+
+    if (retryError && (queue[idx].retries || 0) + 1 < MAX_QUEUE_RETRIES) {
+      const item = queue.splice(idx, 1)[0];
+      item.retries = (item.retries || 0) + 1;
+      item.lastError = String(retryError);
+      queue.push(item);
+    } else {
+      queue.splice(idx, 1);
+    }
+    await writeJsonAtomic(queueFilePath(dataFolder), queue);
+    return queue.length;
+  });
+}
+
+async function processSingleItem(item, ctx, cfg) {
+  const filePath = item.filePath;
+  const ext = path.extname(filePath).toLowerCase();
+  if (!SUPPORTED_AUDIO_EXTS.has(ext)) {
+    console.log(`Omitido (formato no soportado ${ext || "sin ext"}): ${filePath}`);
+    return { status: "skipped" };
+  }
+
+  try {
+    await fs.access(filePath);
+  } catch {
+    console.warn(`Omitido (archivo no encontrado en disco): ${filePath}`);
+    return { status: "skipped" };
+  }
+
+  const { tags: diskTags, durationMs } = await readAudioTags(
+    cfg.ffmpegPath,
+    filePath,
+  );
+
+  const trackInfo = {
+    title: item.title || diskTags.title || path.basename(filePath, ext),
+    artist: item.artist || diskTags.artist || diskTags.album_artist || "",
+    album: item.album || diskTags.album || "",
+    isrc: diskTags.isrc || diskTags.tsrc || "",
+    durationMs,
+  };
+
+  if (!trackInfo.title) {
+    console.warn(`Omitido (sin titulo para buscar en Spotify): ${filePath}`);
+    return { status: "skipped" };
+  }
+
+  const lookup = await spotifyClient.searchTrack({
+    title: trackInfo.title,
+    artist: trackInfo.artist,
+    album: trackInfo.album,
+    isrc: trackInfo.isrc,
+    preferAlbumVersions: cfg.preferAlbumVersions,
+  });
+
+  const decision = pickBestMatch(trackInfo, lookup, {
+    preferAlbumVersions: cfg.preferAlbumVersions,
+    minConfidence: cfg.minConfidence,
+    protectedArtists: cfg.protectedArtists,
+  });
+
+  if (!decision) {
+    console.log(
+      `Sin resultados en Spotify para "${trackInfo.artist} - ${trackInfo.title}"`,
+    );
+    return { status: "nomatch" };
+  }
+
+  if (decision.rejected) {
+    console.log(
+      `Coincidencia descartada (${decision.best.score}% < ${cfg.minConfidence}%) para "${trackInfo.artist} - ${trackInfo.title}" vs "${decision.best.cand.artist} - ${decision.best.cand.title}"`,
+    );
+    return { status: "low_confidence" };
+  }
+
+  const match = decision.best.cand;
+  const target = buildTargetTags(match, cfg.artistSeparator);
+  const wantCover = cfg.embedCover && Boolean(match.coverUrl);
+
+  if (!needsTagUpdate(diskTags, target, wantCover)) {
+    console.log(
+      `Sin cambios necesarios (${decision.best.score}%): ${path.basename(filePath)}`,
+    );
+    return { status: "unchanged" };
+  }
+
+  let cover = null;
+  if (wantCover && COVER_SUPPORTED_EXTS.has(ext)) {
+    cover = await spotifyClient.downloadCover(match.coverUrl);
+  }
+
+  await runFfmpegAtomicWrite({
+    ffmpegPath: cfg.ffmpegPath,
+    filePath,
+    ext,
+    target,
+    cover,
+    dataFolder: ctx.dataFolder,
+  });
+
+  console.log(
+    `Etiquetado (${decision.best.score}%): "${target.artist} - ${target.title}" [${target.album}]`,
+  );
+  return { status: "updated" };
+}
+
+async function triggerLibraryRefresh(api) {
+  if (!api?.url || !api?.key) return;
+  try {
+    const resp = await fetch(`${api.url}/library/refresh`, {
+      method: "POST",
+      headers: {
+        "Content-Type": "application/json",
+        "X-Api-Key": api.key,
+      },
+      body: JSON.stringify({ mode: "quick" }),
+      signal: AbortSignal.timeout(10_000),
+    });
+    if (!resp.ok && resp.status !== 404) {
+      console.warn(`Aurral /library/refresh respondio HTTP ${resp.status}`);
+    } else {
+      console.log("Refresco rapido de biblioteca solicitado a Aurral.");
+    }
+  } catch (err) {
+    console.warn(`No se pudo solicitar refresco a Aurral: ${err.message}`);
+  }
+}
+
+async function drainQueue(ctx) {
+  if (activeDrainPromise) return activeDrainPromise;
+
+  activeDrainPromise = (async () => {
+    const cfg = parseConfig(ctx.settings);
+    spotifyClient.setDelayMs(cfg.requestDelayMs);
+    await spotifyClient.attachCache(ctx.dataFolder);
+
+    let updatedCount = 0;
+    let processedThisRun = 0;
+    const seenFailedInRun = new Set();
+
+    try {
+      while (!shuttingDown) {
+        const item = await peekQueueHead(ctx.dataFolder);
+        if (!item) break;
+
+        if (seenFailedInRun.has(item.filePath)) {
+          // Stop looping on transient failures in this pass; next schedule will retry
+          break;
+        }
+
+        try {
+          const result = await processSingleItem(item, ctx, cfg);
+          if (result.status === "updated") updatedCount++;
+          await popOrRequeue(ctx.dataFolder, item.filePath, null);
+        } catch (err) {
+          console.error(
+            `Error procesando ${path.basename(item.filePath)}: ${err.message}`,
+          );
+          seenFailedInRun.add(item.filePath);
+          await popOrRequeue(ctx.dataFolder, item.filePath, err.message);
+        }
+        processedThisRun++;
+      }
+    } finally {
+      await spotifyClient.flushCache();
+      if (updatedCount > 0 && !shuttingDown) {
+        await triggerLibraryRefresh(ctx.api);
+      }
+      if (processedThisRun > 0) {
+        console.log(
+          `Lote terminado: ${updatedCount} actualizado(s) de ${processedThisRun} procesado(s).`,
+        );
+      }
+      activeDrainPromise = null;
+    }
+
+    return { updatedCount, processedThisRun };
+  })();
+
+  return activeDrainPromise;
+}
+
+function scheduleImmediateDrain(ctx) {
+  latestContext = ctx;
+  if (drainTimer) clearTimeout(drainTimer);
+  drainTimer = setTimeout(() => {
+    drainTimer = null;
+    if (shuttingDown || !latestContext) return;
+    drainQueue(latestContext).catch((err) => {
+      console.error(`Error en procesamiento inmediato: ${err.message}`);
+    });
+  }, DRAIN_DEBOUNCE_MS);
+}
+
+// ---------------------------------------------------------------------------
+// Aurral Plugin Export
+// ---------------------------------------------------------------------------
+
+export default {
+  async test({ settings, dataFolder }) {
+    const cfg = parseConfig(settings);
+
+    // 1. Verify ffmpeg binary works
+    let ffmpegLine = "";
+    try {
+      const { stdout } = await execFileAsync(cfg.ffmpegPath, ["-version"], {
+        timeout: 10_000,
+      });
+      ffmpegLine = String(stdout || "").split(/\r?\n/)[0]?.trim() || "ffmpeg OK";
+    } catch (err) {
+      throw new Error(
+        `No se pudo ejecutar "${cfg.ffmpegPath}": ${err.message}. Verifica la ruta de ffmpeg.`,
+      );
+    }
+
+    // 2. Verify anonymous Spotify Web (TOTP v61 + Pathfinder)
+    spotifyClient.setDelayMs(cfg.requestDelayMs);
+    if (dataFolder) await spotifyClient.attachCache(dataFolder);
+    const { matches } = await spotifyClient.searchRaw("Daft Punk Get Lucky", 1);
+    if (!matches.length) {
+      throw new Error("Spotify respondio pero no devolvio resultados de prueba.");
+    }
+    await spotifyClient.flushCache();
+
+    return {
+      message: `Listo: ${ffmpegLine} | Spotify OK (${matches[0].artist} - ${matches[0].title})`,
+    };
+  },
+
+  events: {
+    async "download.finished"(input) {
+      const { track, settings, libraryFolder, dataFolder, api } = input;
+      const filePath = resolveTrackPath(track?.path, libraryFolder);
+      if (!filePath) return;
+
+      await enqueueTrack(dataFolder, {
+        filePath,
+        title: track?.title || "",
+        artist: track?.artist || "",
+        album: track?.album || "",
+      });
+
+      // Return immediately (<10ms) to never hit Aurral's 10s event timeout,
+      // while kicking off background processing ~300ms later!
+      scheduleImmediateDrain({ settings, libraryFolder, dataFolder, api });
+    },
+  },
+
+  async scheduled(ctx) {
+    await drainQueue(ctx);
+  },
+};
+
+export const __internals = {
+  parseConfig,
+  generateTotp,
+  normalizeText,
+  splitArtistTokens,
+  splitTitleAndCollabs,
+  scoreCandidate,
+  pickBestMatch,
+  parseFfmetadata,
+  readAudioTags,
+  buildTargetTags,
+  needsTagUpdate,
+  runFfmpegAtomicWrite,
+  SpotifyClient,
+  processSingleItem,
+  drainQueue,
+};

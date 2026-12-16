@@ -1,0 +1,80 @@
+{
+  "id": "spotify-tagfix",
+  "name": "Spotify TagFix",
+  "version": "1.0.0",
+  "api": 1,
+  "description": "Corrige automaticamente las etiquetas de las canciones que descarga Aurral usando metadata de Spotify (metodo TagFix).",
+  "uses": [
+    "open.spotify.com",
+    "clienttoken.spotify.com",
+    "api-partner.spotify.com",
+    "i.scdn.co"
+  ],
+  "settings": [
+    {
+      "key": "artistSeparator",
+      "label": "Separador de artistas",
+      "type": "text",
+      "required": false,
+      "placeholder": ", ",
+      "help": "Texto usado para unir varios artistas (por defecto: coma y espacio ', ')."
+    },
+    {
+      "key": "embedCover",
+      "label": "Incrustar portada de Spotify",
+      "type": "boolean",
+      "required": false,
+      "help": "Si se activa, descarga e incrusta la caratula oficial de Spotify en cada archivo descargado."
+    },
+    {
+      "key": "keepSingles",
+      "label": "Aceptar singles sin priorizar album",
+      "type": "boolean",
+      "required": false,
+      "help": "Por defecto prioriza versiones de album frente a singles. Activalo solo si prefieres aceptar singles primero."
+    },
+    {
+      "key": "minConfidence",
+      "label": "Confianza minima (0-100)",
+      "type": "number",
+      "required": false,
+      "placeholder": "70",
+      "help": "Puntaje minimo para aplicar los tags de Spotify sin riesgo de sobrescribir mal (por defecto: 70)."
+    },
+    {
+      "key": "requestDelayMs",
+      "label": "Pausa entre consultas (ms)",
+      "type": "number",
+      "required": false,
+      "placeholder": "250",
+      "help": "Tiempo minimo entre peticiones a Spotify para evitar bloqueos por exceso de velocidad (por defecto: 250 ms)."
+    },
+    {
+      "key": "protectedArtists",
+      "label": "Artistas protegidos",
+      "type": "tags",
+      "required": false,
+      "placeholder": "AC/DC",
+      "help": "Nombres con comas o simbolos que no deben separarse al comparar artistas (ej. Tyler, The Creator)."
+    },
+    {
+      "key": "ffmpegPath",
+      "label": "Ruta de ffmpeg",
+      "type": "text",
+      "required": false,
+      "placeholder": "ffmpeg",
+      "help": "Ejecutable de ffmpeg (por defecto 'ffmpeg', ya incluido en el contenedor Docker oficial de Aurral)."
+    }
+  ],
+  "test": true,
+  "actions": [],
+  "events": [
+    "download.finished"
+  ],
+  "downloadSource": null,
+  "importList": null,
+  "radio": false,
+  "albumGroups": false,
+  "schedule": "15m",
+  "apiAccess": true
+}
