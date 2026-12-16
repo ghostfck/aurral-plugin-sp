@@ -196,6 +196,20 @@ test("ffmpeg escribe tags en mp3, flac, m4a y mp4 preservando AURRAL_IDS y genre
           `${c.ext} should preserve AURRAL_IDS`,
         );
       }
+      // M4A/MP4 must write standard iTunes ilst atoms (readable by Navidrome/TagLib), NEVER QuickTime mdta
+      if (c.ext === ".m4a" || c.ext === ".mp4") {
+        const raw = await fs.readFile(filePath);
+        for (const atom of ["\xa9nam", "\xa9ART", "aART", "\xa9alb", "\xa9day", "trkn"]) {
+          assert.ok(
+            raw.includes(Buffer.from(atom, "latin1")),
+            `${c.ext} must contain standard iTunes atom ${JSON.stringify(atom)}`,
+          );
+        }
+        assert.ok(
+          !raw.includes(Buffer.from("mdta", "latin1")),
+          `${c.ext} must NOT use QuickTime mdta keys`,
+        );
+      }
     }
   } finally {
     await fs.rm(tmpDir, { recursive: true, force: true });

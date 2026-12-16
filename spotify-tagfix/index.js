@@ -1264,7 +1264,7 @@ function buildMetadataArgs(ext, target) {
 function buildContainerArgs(ext) {
   if (ext === ".mp3") return ["-id3v2_version", "3"];
   if (ext === ".m4a" || ext === ".mp4" || ext === ".m4b") {
-    return ["-movflags", "+faststart+use_metadata_tags"];
+    return ["-movflags", "+faststart"];
   }
   return [];
 }
