@@ -260,6 +260,8 @@ test("live Spotify test() + flujo completo download.finished + refresh API", asy
   const port = server.address().port;
 
   try {
+    __internals.setRefreshDebounceMs(350);
+
     // 1. Live plugin.test()
     const testResult = await plugin.test({
       settings: { artistSeparator: ", ", embedCover: false },
@@ -299,10 +301,18 @@ test("live Spotify test() + flujo completo download.finished + refresh API", asy
       `download.finished must return fast, took ${eventElapsedMs}ms`,
     );
 
-    // Wait for immediate background drain to finish
+    // Immediately after download.finished, file MUST be isolated in staging (hidden from Navidrome)
+    const existsInLibImmediately = await fs.access(flacPath).then(() => true, () => false);
+    assert.equal(existsInLibImmediately, false, "Untagged file must be isolated out of libraryFolder");
+    const stagedFiles = await fs.readdir(path.join(dataDir, "staging"));
+    assert.equal(stagedFiles.length, 1, "Untagged file must sit in dataFolder/staging");
+
+    // Wait for immediate background drain to finish and restore tagged file
     let updatedTags = null;
     for (let i = 0; i < 60; i++) {
       await new Promise((r) => setTimeout(r, 250));
+      const existsNow = await fs.access(flacPath).then(() => true, () => false);
+      if (!existsNow) continue;
       const { tags } = await __internals.readAudioTags("ffmpeg", flacPath);
       if (tags.artist && tags.artist.includes("Julian Casablancas")) {
         updatedTags = tags;
@@ -322,8 +332,10 @@ test("live Spotify test() + flujo completo download.finished + refresh API", asy
       updatedTags.lyrics && updatedTags.lyrics.includes("["),
       "Expected synced lyrics embedded in FLAC",
     );
+    const stagedAfter = await fs.readdir(path.join(dataDir, "staging"));
+    assert.equal(stagedAfter.length, 0, "Staging folder must be empty after restore");
 
-    // Wait briefly for refresh call after drain completes
+    // Wait briefly for debounced refresh call after drain completes
     for (let i = 0; i < 20 && refreshCalls.length === 0; i++) {
       await new Promise((r) => setTimeout(r, 150));
     }
@@ -331,6 +343,7 @@ test("live Spotify test() + flujo completo download.finished + refresh API", asy
     assert.equal(refreshCalls[0].apiKey, "secret-test-key");
     assert.deepEqual(refreshCalls[0].body, { mode: "quick" });
   } finally {
+    __internals.setRefreshDebounceMs(12_000);
     server.close();
     await fs.rm(tmpDir, { recursive: true, force: true });
   }
@@ -392,4 +405,83 @@ test("TTML/LyricsPlus parsers y busqueda en vivo de letras sincronizadas (9 fuen
     live.timing === "word_synced" || live.timing === "synced",
     `Expected synced/word_synced lyrics, got ${live.timing} from ${live.providerId}`,
   );
+});
+
+test("recuperacion tras apagado en staging y respaldo en carpeta raiz tras script externo", async () => {
+  const tmpDir = await fs.mkdtemp(path.join(os.tmpdir(), "aurral-recover-"));
+  const libDir = path.join(tmpDir, "library");
+  const dataDir = path.join(tmpDir, "data");
+  await fs.mkdir(path.join(dataDir, "staging"), { recursive: true });
+  await fs.mkdir(libDir, { recursive: true });
+
+  try {
+    // Case A: File already isolated in staging after Docker shutdown, subfolder deleted
+    const stagedFile = path.join(dataDir, "staging", "abc123-costar.m4a");
+    const origSubfolderTarget = path.join(libDir, "Amaarae", "Fountain Baby", "03 - Co-Star.m4a");
+    await makeSilentAudio(stagedFile, ["-c:a", "aac", "-b:a", "128k"]);
+
+    // Case B: Pending item whose file was already moved by 3am script to libraryFolder root
+    const movedRootFile = path.join(libDir, "03 - Co-Star-moved.m4a");
+    const oldSubfolderPath = path.join(libDir, "Amaarae", "Fountain Baby", "03 - Co-Star-moved.m4a");
+    await makeSilentAudio(movedRootFile, ["-c:a", "aac", "-b:a", "128k"]);
+
+    await fs.writeFile(
+      path.join(dataDir, "queue.json"),
+      JSON.stringify([
+        {
+          filePath: origSubfolderTarget,
+          stagedPath: stagedFile,
+          restoreTarget: origSubfolderTarget,
+          title: "Co-Star",
+          artist: "Amaarae",
+          album: "Fountain Baby",
+          retries: 0,
+        },
+        {
+          filePath: oldSubfolderPath,
+          stagedPath: null,
+          title: "Co-Star",
+          artist: "Amaarae",
+          album: "Fountain Baby",
+          retries: 0,
+        },
+      ]),
+      "utf8",
+    );
+
+    await plugin.scheduled({
+      settings: {
+        artistSeparator: ", ",
+        embedCover: false,
+        embedLyrics: false,
+        minConfidence: 70,
+        requestDelayMs: 150,
+      },
+      libraryFolder: libDir,
+      dataFolder: dataDir,
+      api: null,
+    });
+
+    // Case A restored and tagged
+    const { tags: tagsA } = await __internals.readAudioTags("ffmpeg", origSubfolderTarget);
+    assert.equal(tagsA.title, "Co-Star");
+    assert.equal(tagsA.artist, "Amaarae");
+    assert.equal(tagsA.album, "Fountain Baby");
+
+    // Case B found in root, tagged, and kept in root
+    const { tags: tagsB } = await __internals.readAudioTags("ffmpeg", movedRootFile);
+    assert.equal(tagsB.title, "Co-Star");
+    assert.equal(tagsB.artist, "Amaarae");
+    assert.equal(tagsB.album, "Fountain Baby");
+
+    // Staging & queue both clean
+    const remainingQueue = JSON.parse(
+      await fs.readFile(path.join(dataDir, "queue.json"), "utf8"),
+    );
+    assert.equal(remainingQueue.length, 0);
+    const remainingStaged = await fs.readdir(path.join(dataDir, "staging"));
+    assert.equal(remainingStaged.length, 0);
+  } finally {
+    await fs.rm(tmpDir, { recursive: true, force: true });
+  }
 });

@@ -53,6 +53,7 @@ const ALBUM_CACHE_TTL_MS = 7 * 24 * 60 * 60 * 1000;
 const MAX_CACHE_ENTRIES = 600;
 const MAX_QUEUE_RETRIES = 3;
 const DRAIN_DEBOUNCE_MS = 300;
+let refreshDebounceMs = 12_000;
 const HTTP_TIMEOUT_MS = 15_000;
 const COVER_API_TIMEOUT_MS = 6_000;
 const MAX_COVER_BYTES = 6 * 1024 * 1024;
@@ -2504,19 +2505,77 @@ function resolveTrackPath(rawPath, libraryFolder) {
   return path.resolve(libraryFolder, rawPath);
 }
 
+async function fileExists(p) {
+  if (!p) return false;
+  try {
+    await fs.access(p);
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+async function moveFileSafe(src, dst) {
+  if (src === dst) return;
+  await fs.mkdir(path.dirname(dst), { recursive: true });
+  try {
+    await fs.rename(src, dst);
+    return;
+  } catch (err) {
+    if (err?.code !== "EXDEV") throw err;
+  }
+  // Cross-volume safe move (e.g. Docker /music <-> /config)
+  const tmp = `${dst}.mv-${randomBytes(4).toString("hex")}.tmp`;
+  try {
+    const srcStat = await fs.stat(src);
+    await fs.copyFile(src, tmp);
+    const tmpStat = await fs.stat(tmp);
+    if (tmpStat.size !== srcStat.size) {
+      throw new Error("Tamano inconsistente al mover archivo entre volumenes");
+    }
+    await fs.rename(tmp, dst);
+    await fs.unlink(src).catch(() => {});
+  } catch (err) {
+    await fs.rm(tmp, { force: true }).catch(() => {});
+    throw err;
+  }
+}
+
+function makeStagedPath(dataFolder, originalPath) {
+  const ext = path.extname(originalPath).toLowerCase();
+  const base = path
+    .basename(originalPath, ext)
+    .replace(/[^a-zA-Z0-9._-]+/g, "_")
+    .slice(0, 40);
+  return path.join(
+    dataFolder,
+    "staging",
+    `${randomBytes(5).toString("hex")}-${base}${ext}`,
+  );
+}
+
 const spotifyClient = new SpotifyClient();
 let queueLock = Promise.resolve();
 let activeDrainPromise = null;
 let drainTimer = null;
+let refreshTimer = null;
+let pendingRefreshApi = null;
 let latestContext = null;
 let shuttingDown = false;
 
-process.on("disconnect", () => {
+function handleShutdownSignal() {
   shuttingDown = true;
-});
-process.on("SIGTERM", () => {
-  shuttingDown = true;
-});
+  if (refreshTimer && pendingRefreshApi) {
+    clearTimeout(refreshTimer);
+    refreshTimer = null;
+    const apiToFlush = pendingRefreshApi;
+    pendingRefreshApi = null;
+    void triggerLibraryRefresh(apiToFlush);
+  }
+}
+
+process.on("disconnect", handleShutdownSignal);
+process.on("SIGTERM", handleShutdownSignal);
 
 function withQueueLock(fn) {
   const next = queueLock.then(fn, fn);
@@ -2552,6 +2611,16 @@ async function enqueueTrack(dataFolder, item) {
   });
 }
 
+async function updateQueueItem(dataFolder, filePath, patch) {
+  return withQueueLock(async () => {
+    const queue = await readQueue(dataFolder);
+    const idx = queue.findIndex((q) => q.filePath === filePath);
+    if (idx < 0) return;
+    queue[idx] = { ...queue[idx], ...patch };
+    await writeJsonAtomic(queueFilePath(dataFolder), queue);
+  });
+}
+
 async function peekQueueHead(dataFolder) {
   return withQueueLock(async () => {
     const queue = await readQueue(dataFolder);
@@ -2563,43 +2632,125 @@ async function popOrRequeue(dataFolder, filePath, retryError = null) {
   return withQueueLock(async () => {
     const queue = await readQueue(dataFolder);
     const idx = queue.findIndex((q) => q.filePath === filePath);
-    if (idx < 0) return queue.length;
+    if (idx < 0) return { remaining: queue.length, exhausted: false };
 
     if (retryError && (queue[idx].retries || 0) + 1 < MAX_QUEUE_RETRIES) {
       const item = queue.splice(idx, 1)[0];
       item.retries = (item.retries || 0) + 1;
       item.lastError = String(retryError);
       queue.push(item);
-    } else {
-      queue.splice(idx, 1);
+      await writeJsonAtomic(queueFilePath(dataFolder), queue);
+      return { remaining: queue.length, exhausted: false };
     }
+
+    const removed = queue.splice(idx, 1)[0];
     await writeJsonAtomic(queueFilePath(dataFolder), queue);
-    return queue.length;
+    return {
+      remaining: queue.length,
+      exhausted: Boolean(retryError),
+      removed,
+    };
   });
 }
 
+async function locateAndStageItem(item, ctx) {
+  // 1. Already isolated in staging folder (e.g. recovered after server shutdown)
+  if (item.stagedPath && (await fileExists(item.stagedPath))) {
+    return {
+      workPath: item.stagedPath,
+      restoreTarget: item.restoreTarget || item.filePath,
+      staged: true,
+    };
+  }
+
+  // 2. Still at its original download path
+  let sourcePath = null;
+  let restoreTarget = item.filePath;
+  if (await fileExists(item.filePath)) {
+    sourcePath = item.filePath;
+  } else if (ctx.libraryFolder) {
+    // 3. Fallback: external cleanup script already moved the file to libraryFolder root
+    const rootCandidate = path.join(
+      ctx.libraryFolder,
+      path.basename(item.filePath),
+    );
+    if (rootCandidate !== item.filePath && (await fileExists(rootCandidate))) {
+      sourcePath = rootCandidate;
+      restoreTarget = rootCandidate;
+      console.log(
+        `Archivo encontrado en carpeta raiz tras movimiento externo: ${path.basename(rootCandidate)}`,
+      );
+    }
+  }
+
+  if (!sourcePath) return null;
+
+  // Isolate into dataFolder/staging before processing
+  if (ctx.dataFolder) {
+    const stagedPath = makeStagedPath(ctx.dataFolder, sourcePath);
+    await updateQueueItem(ctx.dataFolder, item.filePath, {
+      stagedPath,
+      restoreTarget,
+    });
+    item.stagedPath = stagedPath;
+    item.restoreTarget = restoreTarget;
+    try {
+      await moveFileSafe(sourcePath, stagedPath);
+      return { workPath: stagedPath, restoreTarget, staged: true };
+    } catch (err) {
+      console.warn(
+        `No se pudo aislar ${path.basename(sourcePath)} en staging (${err.message}); procesando en su ruta actual.`,
+      );
+      await updateQueueItem(ctx.dataFolder, item.filePath, {
+        stagedPath: null,
+        restoreTarget,
+      });
+      item.stagedPath = null;
+    }
+  }
+
+  return { workPath: sourcePath, restoreTarget, staged: false };
+}
+
+async function restoreStagedFile(item) {
+  if (!item?.stagedPath) return;
+  const target = item.restoreTarget || item.filePath;
+  if (await fileExists(item.stagedPath)) {
+    await moveFileSafe(item.stagedPath, target);
+  }
+}
+
 async function processSingleItem(item, ctx, cfg) {
-  const filePath = item.filePath;
-  const ext = path.extname(filePath).toLowerCase();
+  const originalPath = item.filePath;
+  const ext = path.extname(originalPath).toLowerCase();
   if (!SUPPORTED_AUDIO_EXTS.has(ext)) {
-    console.log(`Omitido (formato no soportado ${ext || "sin ext"}): ${filePath}`);
+    await restoreStagedFile(item).catch(() => {});
+    console.log(
+      `Omitido (formato no soportado ${ext || "sin ext"}): ${originalPath}`,
+    );
     return { status: "skipped" };
   }
 
-  try {
-    await fs.access(filePath);
-  } catch {
-    console.warn(`Omitido (archivo no encontrado en disco): ${filePath}`);
+  const located = await locateAndStageItem(item, ctx);
+  if (!located) {
+    console.warn(`Omitido (archivo no encontrado en disco): ${originalPath}`);
     return { status: "skipped" };
   }
+
+  const { workPath, restoreTarget, staged } = located;
+  const finalizeRestore = async () => {
+    if (staged && (await fileExists(workPath))) {
+      await moveFileSafe(workPath, restoreTarget);
+    }
+  };
 
   const { tags: diskTags, durationMs } = await readAudioTags(
     cfg.ffmpegPath,
-    filePath,
+    workPath,
   );
 
   const trackInfo = {
-    title: item.title || diskTags.title || path.basename(filePath, ext),
+    title: item.title || diskTags.title || path.basename(originalPath, ext),
     artist: item.artist || diskTags.artist || diskTags.album_artist || "",
     album: item.album || diskTags.album || "",
     isrc: diskTags.isrc || diskTags.tsrc || "",
@@ -2607,7 +2758,8 @@ async function processSingleItem(item, ctx, cfg) {
   };
 
   if (!trackInfo.title) {
-    console.warn(`Omitido (sin titulo para buscar en Spotify): ${filePath}`);
+    await finalizeRestore();
+    console.warn(`Omitido (sin titulo para buscar en Spotify): ${originalPath}`);
     return { status: "skipped" };
   }
 
@@ -2626,6 +2778,7 @@ async function processSingleItem(item, ctx, cfg) {
   });
 
   if (!decision) {
+    await finalizeRestore();
     console.log(
       `Sin resultados en Spotify para "${trackInfo.artist} - ${trackInfo.title}"`,
     );
@@ -2633,6 +2786,7 @@ async function processSingleItem(item, ctx, cfg) {
   }
 
   if (decision.rejected) {
+    await finalizeRestore();
     console.log(
       `Coincidencia descartada (${decision.best.score}% < ${cfg.minConfidence}%) para "${trackInfo.artist} - ${trackInfo.title}" vs "${decision.best.cand.artist} - ${decision.best.cand.title}"`,
     );
@@ -2668,8 +2822,9 @@ async function processSingleItem(item, ctx, cfg) {
     needsTagUpdate(diskTags, target, wantCover) || Boolean(target.lyrics);
 
   if (!audioNeedsWrite && !(cfg.saveLrcFile && lyricsResult)) {
+    await finalizeRestore();
     console.log(
-      `Sin cambios necesarios (${decision.best.score}%): ${path.basename(filePath)}`,
+      `Sin cambios necesarios (${decision.best.score}%): ${path.basename(originalPath)}`,
     );
     return { status: "unchanged" };
   }
@@ -2683,7 +2838,7 @@ async function processSingleItem(item, ctx, cfg) {
   if (audioNeedsWrite) {
     writeRes = await runFfmpegAtomicWrite({
       ffmpegPath: cfg.ffmpegPath,
-      filePath,
+      filePath: workPath,
       ext,
       target,
       cover,
@@ -2691,8 +2846,11 @@ async function processSingleItem(item, ctx, cfg) {
     });
   }
 
+  // Only expose the file back to libraryFolder once tags/cover/lyrics are complete!
+  await finalizeRestore();
+
   if (cfg.saveLrcFile && lyricsResult) {
-    await writeLrcSidecar(filePath, lyricsResult.lyrics);
+    await writeLrcSidecar(restoreTarget, lyricsResult.lyrics);
   }
 
   const coverNote =
@@ -2730,7 +2888,19 @@ async function triggerLibraryRefresh(api) {
   }
 }
 
-async function drainQueue(ctx) {
+function scheduleDebouncedRefresh(api) {
+  if (!api?.url || !api?.key) return;
+  pendingRefreshApi = api;
+  if (refreshTimer) clearTimeout(refreshTimer);
+  refreshTimer = setTimeout(() => {
+    refreshTimer = null;
+    const toCall = pendingRefreshApi;
+    pendingRefreshApi = null;
+    if (toCall) void triggerLibraryRefresh(toCall);
+  }, refreshDebounceMs);
+}
+
+async function drainQueue(ctx, { immediateRefresh = false } = {}) {
   if (activeDrainPromise) return activeDrainPromise;
 
   activeDrainPromise = (async () => {
@@ -2761,14 +2931,35 @@ async function drainQueue(ctx) {
             `Error procesando ${path.basename(item.filePath)}: ${err.message}`,
           );
           seenFailedInRun.add(item.filePath);
-          await popOrRequeue(ctx.dataFolder, item.filePath, err.message);
+          const popRes = await popOrRequeue(
+            ctx.dataFolder,
+            item.filePath,
+            err.message,
+          );
+          // Safety net: if all retries are exhausted, never trap the song in staging!
+          if (popRes.exhausted && popRes.removed) {
+            await restoreStagedFile(popRes.removed).catch((rErr) => {
+              console.error(
+                `No se pudo restaurar archivo desde staging tras agotar reintentos: ${rErr.message}`,
+              );
+            });
+          }
         }
         processedThisRun++;
       }
     } finally {
       await spotifyClient.flushCache();
-      if (updatedCount > 0 && !shuttingDown) {
-        await triggerLibraryRefresh(ctx.api);
+      if (updatedCount > 0) {
+        if (immediateRefresh || shuttingDown) {
+          if (refreshTimer) {
+            clearTimeout(refreshTimer);
+            refreshTimer = null;
+          }
+          pendingRefreshApi = null;
+          await triggerLibraryRefresh(ctx.api);
+        } else {
+          scheduleDebouncedRefresh(ctx.api);
+        }
       }
       if (processedThisRun > 0) {
         console.log(
@@ -2837,21 +3028,43 @@ export default {
       const filePath = resolveTrackPath(track?.path, libraryFolder);
       if (!filePath) return;
 
+      const ext = path.extname(filePath).toLowerCase();
+      if (!SUPPORTED_AUDIO_EXTS.has(ext)) return;
+
+      // Write-ahead log + immediate quarantine into dataFolder/staging so
+      // Navidrome / Syncthing never see an untagged file if the server shuts down.
+      let stagedPath = null;
+      if (dataFolder && (await fileExists(filePath))) {
+        stagedPath = makeStagedPath(dataFolder, filePath);
+      }
+
       await enqueueTrack(dataFolder, {
         filePath,
+        stagedPath,
+        restoreTarget: filePath,
         title: track?.title || "",
         artist: track?.artist || "",
         album: track?.album || "",
       });
 
-      // Return immediately (<10ms) to never hit Aurral's 10s event timeout,
-      // while kicking off background processing ~300ms later!
+      if (stagedPath) {
+        try {
+          await moveFileSafe(filePath, stagedPath);
+        } catch (err) {
+          console.warn(
+            `No se pudo aislar inmediatamente ${path.basename(filePath)} (${err.message}); se reintentara al procesar.`,
+          );
+          await updateQueueItem(dataFolder, filePath, { stagedPath: null });
+        }
+      }
+
+      // Return quickly (<10s limit) and start processing ~300ms later!
       scheduleImmediateDrain({ settings, libraryFolder, dataFolder, api });
     },
   },
 
   async scheduled(ctx) {
-    await drainQueue(ctx);
+    await drainQueue(ctx, { immediateRefresh: true });
   },
 };
 
@@ -2868,6 +3081,7 @@ export const __internals = {
   buildTargetTags,
   needsTagUpdate,
   runFfmpegAtomicWrite,
+  moveFileSafe,
   SpotifyClient,
   resolveBestCover,
   ttmlToLrc,
@@ -2875,4 +3089,7 @@ export const __internals = {
   resolveBestLyrics,
   processSingleItem,
   drainQueue,
+  setRefreshDebounceMs(ms) {
+    refreshDebounceMs = ms;
+  },
 };
