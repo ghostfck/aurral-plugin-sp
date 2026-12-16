@@ -4,6 +4,7 @@
   "version": "1.0.0",
   "api": 1,
   "description": "Corrige automaticamente las etiquetas de las canciones que descarga Aurral usando metadata de Spotify (metodo TagFix).",
+  "repository": "https://github.com/ghostfck/aurral-plugin-sp",
   "uses": [
     "open.spotify.com",
     "clienttoken.spotify.com",

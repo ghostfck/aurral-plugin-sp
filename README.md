@@ -15,17 +15,17 @@ Plugin oficial-compatible para [Aurral](https://github.com/lklynet/aurral) que c
 
 ## Instalación en Aurral (desde GitHub — recomendado)
 
-1. Crea un repositorio en GitHub (por ejemplo `aurral-spotify-tagfix`) y sube el contenido de esta carpeta:
+1. Sube el contenido de esta carpeta a tu repositorio de GitHub:
    ```bash
    git init
    git add .
    git commit -m "Initial release: Spotify TagFix plugin v1.0.0"
    git branch -M main
-   git remote add origin https://github.com/TU_USUARIO/aurral-spotify-tagfix.git
+   git remote add origin https://github.com/ghostfck/aurral-plugin-sp.git
    git push -u origin main
    ```
 2. En tu servidor Aurral (Docker Linux), abre **Settings → Plugins**.
-3. Pega la URL de tu repositorio de GitHub (`https://github.com/TU_USUARIO/aurral-spotify-tagfix`).
+3. Pega la URL de tu repositorio de GitHub (`https://github.com/ghostfck/aurral-plugin-sp`).
 4. Aurral detectará automáticamente el plugin **`spotify-tagfix`** (carpeta `spotify-tagfix/`). Instálalo y actívalo.
 5. Pulsa el botón **Test** en la página del plugin para comprobar que `ffmpeg` y Spotify responden correctamente.
 
