@@ -1,15 +1,19 @@
 {
   "id": "spotify-tagfix",
   "name": "Spotify TagFix",
-  "version": "1.0.2",
+  "version": "1.1.0",
   "api": 1,
-  "description": "Corrige automaticamente las etiquetas de las canciones que descarga Aurral usando metadata de Spotify (metodo TagFix).",
+  "description": "Corrige automaticamente las etiquetas de las canciones que descarga Aurral usando metadata de Spotify y portadas HD (iTunes/Deezer/Spotify).",
   "repository": "https://github.com/ghostfck/aurral-plugin-sp",
   "uses": [
     "open.spotify.com",
     "clienttoken.spotify.com",
     "api-partner.spotify.com",
-    "i.scdn.co"
+    "i.scdn.co",
+    "itunes.apple.com",
+    "is1-ssl.mzstatic.com",
+    "api.deezer.com",
+    "cdn-images.dzcdn.net"
   ],
   "settings": [
     {
@@ -22,10 +26,18 @@
     },
     {
       "key": "embedCover",
-      "label": "Incrustar portada de Spotify",
+      "label": "Incrustar portada HD",
       "type": "boolean",
       "required": false,
-      "help": "Si se activa, descarga e incrusta la caratula oficial de Spotify en cada archivo descargado."
+      "help": "Si se activa, descarga e incrusta la portada en alta resolucion (iTunes -> Deezer -> Spotify)."
+    },
+    {
+      "key": "coverResolution",
+      "label": "Resolucion de portada (px)",
+      "type": "number",
+      "required": false,
+      "placeholder": "1400",
+      "help": "Tamano objetivo en pixeles para portadas HD de iTunes/Deezer (entre 600 y 3000; por defecto: 1400)."
     },
     {
       "key": "keepSingles",

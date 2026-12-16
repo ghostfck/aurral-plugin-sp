@@ -317,3 +317,26 @@ test("live Spotify test() + flujo completo download.finished + refresh API", asy
     await fs.rm(tmpDir, { recursive: true, force: true });
   }
 });
+
+test("cascada HD obtiene portada alta resolucion (iTunes/Deezer) para Amaarae - Fountain Baby", async () => {
+  const match = {
+    albumId: "test-fountain-baby",
+    title: "Co-Star",
+    artist: "Amaarae",
+    artists: ["Amaarae"],
+    albumArtist: "Amaarae",
+    albumArtists: ["Amaarae"],
+    album: "Fountain Baby",
+    coverUrl: null,
+  };
+  const cover = await __internals.resolveBestCover(match, {
+    coverResolution: 1400,
+    protectedArtists: [],
+  });
+  assert.ok(cover, "Expected an HD cover from iTunes or Deezer");
+  assert.ok(
+    cover.source.startsWith("iTunes") || cover.source.startsWith("Deezer"),
+    `Expected iTunes or Deezer, got ${cover.source}`,
+  );
+  assert.ok(cover.buffer.length > 10_000, `Expected HD image > 10KB, got ${cover.buffer.length}`);
+});

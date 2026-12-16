@@ -54,7 +54,14 @@ const MAX_CACHE_ENTRIES = 600;
 const MAX_QUEUE_RETRIES = 3;
 const DRAIN_DEBOUNCE_MS = 300;
 const HTTP_TIMEOUT_MS = 15_000;
+const COVER_API_TIMEOUT_MS = 6_000;
+const MAX_COVER_BYTES = 6 * 1024 * 1024;
+const MIN_COVER_BYTES = 2 * 1024;
 const FFMPEG_TIMEOUT_MS = 60_000;
+
+const ITUNES_SEARCH_URL = "https://itunes.apple.com/search";
+const DEEZER_ALBUM_SEARCH_URL = "https://api.deezer.com/search/album";
+const ALBUM_SUFFIX_RE = /\s*[-–—]\s*(?:single|ep)\s*$/i;
 
 const APP_CONFIG_RE =
   /<script id="appServerConfig" type="text\/plain">([^<]+)<\/script>/;
@@ -88,6 +95,11 @@ function parseConfig(settings = {}) {
   const artistSeparator = rawSep.length > 0 ? rawSep : ", ";
 
   const embedCover = Boolean(settings.embedCover);
+  const parsedCoverRes = Number(settings.coverResolution);
+  const coverResolution =
+    Number.isFinite(parsedCoverRes) && parsedCoverRes >= 600 && parsedCoverRes <= 3000
+      ? Math.round(parsedCoverRes)
+      : 1400;
   const preferAlbumVersions = !Boolean(settings.keepSingles);
 
   const parsedMin = Number(settings.minConfidence);
@@ -122,6 +134,7 @@ function parseConfig(settings = {}) {
   return {
     artistSeparator,
     embedCover,
+    coverResolution,
     preferAlbumVersions,
     minConfidence,
     requestDelayMs,
@@ -1101,14 +1114,241 @@ class SpotifyClient {
         .split(";")[0]
         .trim()
         .toLowerCase();
+      if (!mime.startsWith("image/jpeg") && !mime.startsWith("image/png")) {
+        return null;
+      }
       const buffer = Buffer.from(await resp.arrayBuffer());
-      if (!buffer.length) return null;
+      if (buffer.length < MIN_COVER_BYTES || buffer.length > MAX_COVER_BYTES) {
+        return null;
+      }
       const ext = mime.includes("png") ? ".png" : ".jpg";
-      return { buffer, ext, mime };
+      return { buffer, ext, mime, source: "Spotify", url: coverUrl };
     } catch {
       return null;
     }
   }
+}
+
+// ---------------------------------------------------------------------------
+// High-Resolution Cover Art Cascade (iTunes -> Deezer -> Spotify)
+// ---------------------------------------------------------------------------
+
+const coverBufferMemCache = new Map();
+
+function cleanAlbumForCover(name) {
+  return String(name || "").replace(ALBUM_SUFFIX_RE, "").trim();
+}
+
+function scoreCoverCandidate(match, candArtist, candAlbum, protectedArtists) {
+  const targetAlbum = cleanAlbumForCover(match.album || match.title);
+  const targetArtists = match.albumArtists?.length
+    ? match.albumArtists
+    : match.artists || [];
+  const normCandAlbum = cleanAlbumForCover(candAlbum);
+  const candArtistTokens = splitArtistTokens(candArtist, protectedArtists);
+
+  const albumSim = textSimilarity(targetAlbum, normCandAlbum);
+  const artSim = artistSimilarity(targetArtists, candArtistTokens);
+  const combined = 0.6 * albumSim + 0.4 * artSim;
+  return { albumSim, artSim, combined };
+}
+
+async function fetchImageChecked(url, sourceLabel) {
+  if (!url) return null;
+  try {
+    const resp = await fetch(url, {
+      headers: { "User-Agent": USER_AGENT },
+      signal: AbortSignal.timeout(COVER_API_TIMEOUT_MS),
+    });
+    if (!resp.ok) return null;
+    const mime = String(resp.headers.get("content-type") || "image/jpeg")
+      .split(";")[0]
+      .trim()
+      .toLowerCase();
+    if (!mime.startsWith("image/jpeg") && !mime.startsWith("image/png")) {
+      return null;
+    }
+    const buffer = Buffer.from(await resp.arrayBuffer());
+    if (buffer.length < MIN_COVER_BYTES || buffer.length > MAX_COVER_BYTES) {
+      return null;
+    }
+    const ext = mime.includes("png") ? ".png" : ".jpg";
+    return { buffer, ext, mime, source: sourceLabel, url };
+  } catch {
+    return null;
+  }
+}
+
+async function findItunesCoverUrl(match, targetSize, protectedArtists) {
+  const artist = match.albumArtists?.[0] || match.artists?.[0] || "";
+  const album = cleanAlbumForCover(match.album || match.title);
+  if (!artist || !album) return null;
+
+  const queries = [
+    { entity: "album", term: `${artist} ${album}` },
+    ...(match.title && match.title !== album
+      ? [{ entity: "song", term: `${artist} ${match.title}` }]
+      : []),
+  ];
+
+  for (const { entity, term } of queries) {
+    try {
+      const params = new URLSearchParams({ term, entity, limit: "6" });
+      const resp = await fetch(`${ITUNES_SEARCH_URL}?${params}`, {
+        headers: { "User-Agent": USER_AGENT },
+        signal: AbortSignal.timeout(COVER_API_TIMEOUT_MS),
+      });
+      if (!resp.ok) continue;
+      const data = await resp.json();
+      const results = Array.isArray(data?.results) ? data.results : [];
+
+      let best = null;
+      for (const item of results) {
+        const artUrl = String(item?.artworkUrl100 || "");
+        if (!artUrl) continue;
+        const candAlbum = item?.collectionName || item?.trackName || "";
+        const candArtist = item?.artistName || "";
+        const s = scoreCoverCandidate(
+          match,
+          candArtist,
+          candAlbum,
+          protectedArtists,
+        );
+        if (s.albumSim >= 0.78 && s.artSim >= 0.75 && s.combined >= 0.82) {
+          if (!best || s.combined > best.score) {
+            best = { score: s.combined, artUrl };
+          }
+        }
+      }
+
+      if (best) {
+        return best.artUrl.replace(
+          /\/\d+x\d+bb\.[a-z]+$/i,
+          `/${targetSize}x${targetSize}bb.jpg`,
+        );
+      }
+    } catch {
+      // Ignore network/timeout errors and fall through to next source
+    }
+  }
+  return null;
+}
+
+async function findDeezerCoverUrls(match, targetSize, protectedArtists) {
+  const artist = match.albumArtists?.[0] || match.artists?.[0] || "";
+  const album = cleanAlbumForCover(match.album || match.title);
+  if (!artist || !album) return [];
+
+  const queries = [
+    `artist:"${artist}" album:"${album}"`,
+    `${artist} ${album}`,
+  ];
+
+  for (const q of queries) {
+    try {
+      const params = new URLSearchParams({ q, limit: "6" });
+      const resp = await fetch(`${DEEZER_ALBUM_SEARCH_URL}?${params}`, {
+        headers: { "User-Agent": USER_AGENT },
+        signal: AbortSignal.timeout(COVER_API_TIMEOUT_MS),
+      });
+      if (!resp.ok) continue;
+      const data = await resp.json();
+      const results = Array.isArray(data?.data) ? data.data : [];
+
+      let best = null;
+      for (const item of results) {
+        const xl = String(item?.cover_xl || "");
+        if (!xl) continue;
+        const s = scoreCoverCandidate(
+          match,
+          item?.artist?.name || "",
+          item?.title || "",
+          protectedArtists,
+        );
+        if (s.albumSim >= 0.78 && s.artSim >= 0.75 && s.combined >= 0.82) {
+          if (!best || s.combined > best.score) {
+            best = { score: s.combined, xl };
+          }
+        }
+      }
+
+      if (best) {
+        const urls = [];
+        if (targetSize > 1000 && best.xl.includes("/1000x1000-")) {
+          urls.push(
+            best.xl.replace("/1000x1000-", `/${targetSize}x${targetSize}-`),
+          );
+        }
+        urls.push(best.xl);
+        return urls;
+      }
+    } catch {
+      // Fall through
+    }
+  }
+  return [];
+}
+
+async function resolveBestCover(match, cfg) {
+  const targetSize = cfg.coverResolution || 1400;
+  const cacheKey = `cover:${match.albumId || normalizeQuery(`${match.albumArtist}:${match.album}`)}:${targetSize}`;
+
+  // 1. Fast in-memory buffer reuse within the same album batch
+  if (coverBufferMemCache.has(cacheKey)) {
+    return coverBufferMemCache.get(cacheKey);
+  }
+
+  const remember = (coverObj) => {
+    if (!coverObj) return null;
+    if (coverBufferMemCache.size >= 40) {
+      const oldest = coverBufferMemCache.keys().next().value;
+      if (oldest !== undefined) coverBufferMemCache.delete(oldest);
+    }
+    coverBufferMemCache.set(cacheKey, coverObj);
+    spotifyClient.setCached(
+      cacheKey,
+      { url: coverObj.url, source: coverObj.source },
+      ALBUM_CACHE_TTL_MS,
+    );
+    return coverObj;
+  };
+
+  // 2. Persistent URL cache hit (skip searching APIs again)
+  const cachedMeta = spotifyClient.getCached(cacheKey);
+  if (cachedMeta?.url) {
+    const cover = await fetchImageChecked(cachedMeta.url, cachedMeta.source);
+    if (cover) return remember(cover);
+  }
+
+  // 3. Source 1: iTunes / Apple Music HD (default 1400x1400, up to 3000x3000)
+  const itunesUrl = await findItunesCoverUrl(
+    match,
+    targetSize,
+    cfg.protectedArtists,
+  );
+  if (itunesUrl) {
+    const cover = await fetchImageChecked(itunesUrl, `iTunes ${targetSize}px`);
+    if (cover) return remember(cover);
+  }
+
+  // 4. Source 2: Deezer HD (1000x1000+ cover_xl)
+  const deezerUrls = await findDeezerCoverUrls(
+    match,
+    targetSize,
+    cfg.protectedArtists,
+  );
+  for (const dzUrl of deezerUrls) {
+    const cover = await fetchImageChecked(dzUrl, "Deezer HD");
+    if (cover) return remember(cover);
+  }
+
+  // 5. Source 3: Spotify official cover fallback (640x640)
+  if (match.coverUrl) {
+    const cover = await spotifyClient.downloadCover(match.coverUrl);
+    if (cover) return remember(cover);
+  }
+
+  return null;
 }
 
 // ---------------------------------------------------------------------------
@@ -1534,7 +1774,7 @@ async function processSingleItem(item, ctx, cfg) {
 
   const match = decision.best.cand;
   const target = buildTargetTags(match, cfg.artistSeparator);
-  const wantCover = cfg.embedCover && Boolean(match.coverUrl);
+  const wantCover = cfg.embedCover;
 
   if (!needsTagUpdate(diskTags, target, wantCover)) {
     console.log(
@@ -1545,10 +1785,10 @@ async function processSingleItem(item, ctx, cfg) {
 
   let cover = null;
   if (wantCover && COVER_SUPPORTED_EXTS.has(ext)) {
-    cover = await spotifyClient.downloadCover(match.coverUrl);
+    cover = await resolveBestCover(match, cfg);
   }
 
-  await runFfmpegAtomicWrite({
+  const writeRes = await runFfmpegAtomicWrite({
     ffmpegPath: cfg.ffmpegPath,
     filePath,
     ext,
@@ -1557,8 +1797,12 @@ async function processSingleItem(item, ctx, cfg) {
     dataFolder: ctx.dataFolder,
   });
 
+  const coverNote =
+    writeRes.coverApplied && cover?.source
+      ? ` | portada: ${cover.source} (${Math.round(cover.buffer.length / 1024)} KB)`
+      : "";
   console.log(
-    `Etiquetado (${decision.best.score}%): "${target.artist} - ${target.title}" [${target.album}]`,
+    `Etiquetado (${decision.best.score}%): "${target.artist} - ${target.title}" [${target.album}]${coverNote}`,
   );
   return { status: "updated" };
 }
@@ -1724,6 +1968,7 @@ export const __internals = {
   needsTagUpdate,
   runFfmpegAtomicWrite,
   SpotifyClient,
+  resolveBestCover,
   processSingleItem,
   drainQueue,
 };
