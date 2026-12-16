@@ -1,19 +1,21 @@
 {
   "id": "spotify-tagfix",
   "name": "Spotify TagFix",
-  "version": "1.1.0",
+  "version": "1.2.0",
   "api": 1,
-  "description": "Corrige automaticamente las etiquetas de las canciones que descarga Aurral usando metadata de Spotify y portadas HD (iTunes/Deezer/Spotify).",
+  "description": "Corrige automaticamente etiquetas (Spotify), portadas HD (iTunes/Deezer/Spotify) y letras sincronizadas (9 fuentes de TagFix) en descargas de Aurral.",
   "repository": "https://github.com/ghostfck/aurral-plugin-sp",
   "uses": [
-    "open.spotify.com",
-    "clienttoken.spotify.com",
-    "api-partner.spotify.com",
-    "i.scdn.co",
+    "spotify.com",
     "itunes.apple.com",
-    "is1-ssl.mzstatic.com",
-    "api.deezer.com",
-    "cdn-images.dzcdn.net"
+    "deezer.com",
+    "lyricsplus.binimum.org",
+    "lrc.red",
+    "betterlyrics.org",
+    "lrclib.net",
+    "music.163.com",
+    "y.qq.com",
+    "kugou.com"
   ],
   "settings": [
     {
@@ -38,6 +40,28 @@
       "required": false,
       "placeholder": "1400",
       "help": "Tamano objetivo en pixeles para portadas HD de iTunes/Deezer (entre 600 y 3000; por defecto: 1400)."
+    },
+    {
+      "key": "embedLyrics",
+      "label": "Incrustar letras sincronizadas",
+      "type": "boolean",
+      "required": false,
+      "help": "Busca letras (palabra por palabra / LRC / texto) en las 9 fuentes de TagFix y las incrusta dentro del archivo de audio."
+    },
+    {
+      "key": "saveLrcFile",
+      "label": "Guardar archivo .lrc externo",
+      "type": "boolean",
+      "required": false,
+      "help": "Opcional: guarda tambien un archivo .lrc junto a la cancion descargada."
+    },
+    {
+      "key": "lyricsProviders",
+      "label": "Orden de fuentes de letras",
+      "type": "text",
+      "required": false,
+      "placeholder": "applemusic,lrcred,lyricsplus,betterlyrics,unison,lrclib,qqmusic,kugou",
+      "help": "IDs separados por coma en orden de prioridad. Disponibles: applemusic, lrcred, lyricsplus, betterlyrics, unison, lrclib, qqmusic, kugou, netease."
     },
     {
       "key": "keepSingles",

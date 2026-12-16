@@ -63,6 +63,8 @@ test("manifest.json cumple el esquema estricto de Aurral", async () => {
   assert.equal(manifest.schedule, "15m");
   assert.equal(manifest.apiAccess, true);
   assert.deepEqual(manifest.actions, []);
+  assert.ok(manifest.uses.length <= 10, `uses max 10, got ${manifest.uses.length}`);
+  assert.ok(manifest.settings.length <= 30, `settings max 30, got ${manifest.settings.length}`);
   const validTypes = new Set(["text", "password", "number", "boolean"]);
   const keys = new Set();
   for (const s of manifest.settings) {
@@ -272,6 +274,7 @@ test("live Spotify test() + flujo completo download.finished + refresh API", asy
       settings: {
         artistSeparator: ", ",
         embedCover: true,
+        embedLyrics: true,
         minConfidence: 70,
         requestDelayMs: 150,
       },
@@ -304,6 +307,10 @@ test("live Spotify test() + flujo completo download.finished + refresh API", asy
     assert.equal(updatedTags.date, "2013");
     assert.equal(updatedTags.genre, "Electronic");
     assert.equal(updatedTags.aurral_ids, "test-aurral-id-999");
+    assert.ok(
+      updatedTags.lyrics && updatedTags.lyrics.includes("["),
+      "Expected synced lyrics embedded in FLAC",
+    );
 
     // Wait briefly for refresh call after drain completes
     for (let i = 0; i < 20 && refreshCalls.length === 0; i++) {
@@ -339,4 +346,39 @@ test("cascada HD obtiene portada alta resolucion (iTunes/Deezer) para Amaarae - 
     `Expected iTunes or Deezer, got ${cover.source}`,
   );
   assert.ok(cover.buffer.length > 10_000, `Expected HD image > 10KB, got ${cover.buffer.length}`);
+});
+
+test("TTML/LyricsPlus parsers y busqueda en vivo de letras sincronizadas (9 fuentes TagFix)", async () => {
+  const sampleTtml = `<tt><body><div><p begin="00:10.500"><span begin="00:10.500">Hello</span> <span begin="00:11.200">world &amp; friends</span></p></div></body></tt>`;
+  const parsed = __internals.ttmlToLrc(sampleTtml);
+  assert.equal(parsed.wordLrc, "[00:10.50] <00:10.50>Hello <00:11.20>world & friends");
+  assert.equal(parsed.lineLrc, "[00:10.50] Hello world & friends");
+  assert.equal(parsed.plain, "Hello world & friends");
+
+  const lp = __internals.lyricsplusJsonToLrc({
+    lyrics: [
+      {
+        time: 5250,
+        text: "One more time",
+        syllabus: [
+          { time: 5250, text: "One" },
+          { time: 5600, text: "more" },
+          { time: 5900, text: "time" },
+        ],
+      },
+    ],
+  });
+  assert.equal(lp.wordLrc, "[00:05.25] <00:05.25>One <00:05.60>more <00:05.90>time");
+
+  const live = await __internals.resolveBestLyrics({
+    title: "Instant Crush",
+    artist: "Daft Punk",
+    album: "Random Access Memories",
+    durationMs: 337560,
+  });
+  assert.ok(live, "Expected live lyrics from TagFix provider cascade");
+  assert.ok(
+    live.timing === "word_synced" || live.timing === "synced",
+    `Expected synced/word_synced lyrics, got ${live.timing} from ${live.providerId}`,
+  );
 });
